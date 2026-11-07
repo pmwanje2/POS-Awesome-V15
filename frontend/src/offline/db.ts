@@ -1106,7 +1106,8 @@ function statusDateRange(
 
 async function pruneInvoiceOutboxRows(cutoff: number, cutoffIso: string) {
 	let deleted = 0;
-	for (const status of ["acknowledged", "dead_letter"]) {
+	// Exhausted requests are unresolved sales, not disposable cache entries.
+	for (const status of ["acknowledged"]) {
 		deleted += await pruneCollectionInChunks(
 			"invoice_outbox",
 			(table) =>
@@ -1325,7 +1326,30 @@ export function toggleManualOffline() {
 	setManualOffline(!memory.manual_offline);
 }
 
+export async function assertOfflineDataCanBeCleared() {
+	if (!db.isOpen()) await db.open();
+	const [writes, outbox, legacy] = await Promise.all([
+		db.table("write_queue").toArray(),
+		db.table("invoice_outbox").toArray(),
+		db.table("queue").toArray(),
+	]);
+	const pending =
+		writes.some((row) => row.status !== "synced") ||
+		outbox.some((row) => row.status !== "acknowledged") ||
+		legacy.some((row) => Array.isArray(row.value) && row.value.length);
+	const journals =
+		typeof localStorage !== "undefined" &&
+		Object.keys(localStorage).some((key) =>
+			key.startsWith("posa_invoice_intent_"),
+		);
+	if (pending || journals)
+		throw new Error(
+			"Cache was kept because unsynced transactions exist. Reconcile transactions and review/export recovery data before clearing.",
+		);
+}
+
 export async function clearAllCache() {
+	await assertOfflineDataCanBeCleared();
 	try {
 		if (db.isOpen()) {
 			await db.close();
@@ -1334,6 +1358,7 @@ export async function clearAllCache() {
 		await db.open();
 	} catch (e) {
 		console.error("Failed to clear IndexedDB cache", e);
+		throw e;
 	}
 
 	if (typeof localStorage !== "undefined") {
