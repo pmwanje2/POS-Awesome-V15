@@ -24,6 +24,7 @@ from posawesome.posawesome.doctype.pos_closing_shift.closing_processing.invoices
     delete_draft_invoices,
     _set_closing_entry_invoices,
     _clear_closing_entry_invoices,
+    validate_closing_shift_consolidation_prereqs,
     consolidate_closing_shift_invoices,
 )
 
@@ -56,6 +57,7 @@ class POSClosingShift(Document):
                 title=_("Invalid Opening Entry"),
             )
         self.update_payment_reconciliation()
+        validate_closing_shift_consolidation_prereqs(self)
 
     def update_payment_reconciliation(self):
         # update the difference values in Payment Reconciliation child table

@@ -152,6 +152,108 @@ def submit_printed_invoices(pos_opening_shift, doctype):
     return skipped_invoices
 
 
+def validate_closing_shift_consolidation_prereqs(closing_shift_doc):
+    """Fail fast during validate if POS Invoice consolidation would crash on disabled master records."""
+    pos_profile = closing_shift_doc.get("pos_profile")
+    if not pos_profile:
+        return
+
+    if not frappe.utils.cint(
+        frappe.db.get_value(
+            "POS Profile",
+            pos_profile,
+            "create_pos_invoice_instead_of_sales_invoice",
+        )
+    ):
+        return
+
+    pos_invoices = [
+        d.get("pos_invoice")
+        for d in (closing_shift_doc.get("pos_transactions") or [])
+        if d.get("pos_invoice")
+    ]
+    if not pos_invoices:
+        return
+
+    posting_date = str(
+        frappe.utils.getdate(closing_shift_doc.get("posting_date") or frappe.utils.nowdate())
+    )[:10]
+
+    blocked_items = frappe.db.sql(
+        """
+        SELECT DISTINCT
+            pii.item_code,
+            COALESCE(it.item_name, pii.item_code) AS item_name,
+            it.disabled,
+            it.end_of_life
+        FROM `tabPOS Invoice Item` pii
+        INNER JOIN `tabItem` it ON it.name = pii.item_code
+        WHERE pii.parent IN %(invoices)s
+          AND (
+              IFNULL(it.disabled, 0) = 1
+              OR (
+                  it.end_of_life IS NOT NULL
+                  AND it.end_of_life != '0000-00-00'
+                  AND it.end_of_life <= %(posting_date)s
+              )
+          )
+        ORDER BY pii.item_code
+        """,
+        {"invoices": tuple(pos_invoices), "posting_date": posting_date},
+        as_dict=True,
+    )
+
+    blocked_customers = frappe.db.sql(
+        """
+        SELECT DISTINCT
+            pi.customer,
+            COALESCE(c.customer_name, pi.customer) AS customer_name
+        FROM `tabPOS Invoice` pi
+        INNER JOIN `tabCustomer` c ON c.name = pi.customer
+        WHERE pi.name IN %(invoices)s
+          AND IFNULL(c.disabled, 0) = 1
+        ORDER BY pi.customer
+        """,
+        {"invoices": tuple(pos_invoices)},
+        as_dict=True,
+    )
+
+    reasons = []
+    if blocked_items:
+        item_labels = ", ".join(
+            f"{row.item_code} ({row.item_name})"
+            if row.get("item_name") and row.get("item_name") != row.item_code
+            else str(row.item_code)
+            for row in blocked_items
+        )
+        reasons.append(
+            _(
+                "Disabled or end-of-life items referenced by shift invoices: {0}. "
+                "Re-enable or re-approve them before closing this shift."
+            ).format(item_labels)
+        )
+
+    if blocked_customers:
+        customer_labels = ", ".join(
+            f"{row.customer} ({row.customer_name})"
+            if row.get("customer_name") and row.get("customer_name") != row.customer
+            else str(row.customer)
+            for row in blocked_customers
+        )
+        reasons.append(
+            _(
+                "Disabled customers referenced by shift invoices: {0}. "
+                "Re-enable them before closing this shift."
+            ).format(customer_labels)
+        )
+
+    if reasons:
+        frappe.throw(
+            " ".join(reasons),
+            title=_("Cannot Consolidate Shift Invoices"),
+        )
+
+
 def consolidate_closing_shift_invoices(closing_shift_doc):
     if frappe.db.get_value(
         "POS Profile",
@@ -183,4 +285,25 @@ def consolidate_closing_shift_invoices(closing_shift_doc):
                 invoices_by_currency.setdefault(invoice.currency, []).append(invoice)
 
             for invoices in invoices_by_currency.values():
-                consolidate_pos_invoices(pos_invoices=invoices)
+                try:
+                    consolidate_pos_invoices(pos_invoices=invoices)
+                except Exception as exc:
+                    # ERPNext's create_merge_logs pops frappe.message_log on failure when
+                    # closing_entry=None, leaving HTTP 417 with an empty _server_messages body.
+                    local_log = getattr(getattr(frappe, "local", None), "message_log", None)
+                    global_log = getattr(frappe, "message_log", None)
+                    if not local_log and not global_log:
+                        detail = str(exc).strip() or _(
+                            "Failed to consolidate POS Invoices for closing shift."
+                        )
+                        exc_cls = (
+                            type(exc)
+                            if isinstance(exc, frappe.ValidationError)
+                            else frappe.ValidationError
+                        )
+                        frappe.throw(
+                            detail,
+                            exc=exc_cls,
+                            title=_("Shift Consolidation Failed"),
+                        )
+                    raise
