@@ -219,7 +219,9 @@ const loadingApi = (() => {
 const globalLoading = loadingApi?.overlayVisible || ref(false);
 const getScopeState =
 	typeof loadingApi?.getScopeState === "function" ? loadingApi.getScopeState : createFallbackLoadingScope;
-const { get_closing_data } = usePosShift();
+const { get_closing_data, submit_closing_pos } = usePosShift(() => {
+	eventBus?.emit("open_opening_dialog");
+});
 const syncStore = useSyncStore();
 const customersStore = useCustomersStore();
 const itemsStore = useItemsStore();
@@ -954,6 +956,7 @@ onBeforeUnmount(() => {
 		eventBus.off("data-load-progress");
 		eventBus.off("print_last_invoice");
 		eventBus.off("sync_invoices");
+		eventBus.off("submit_closing_pos", handleSubmitClosingPos);
 	}
 
 	window.removeEventListener("resize", adjust_frappe_sidebar_offset);
@@ -1095,6 +1098,10 @@ const initializeData = async () => {
 	void finishInitialOfflineResourceSync();
 };
 
+const handleSubmitClosingPos = (data) => {
+	submit_closing_pos(data);
+};
+
 const setupEventListeners = () => {
 	if (eventBus) {
 		// Track last submitted invoice id
@@ -1119,6 +1126,8 @@ const setupEventListeners = () => {
 		eventBus.on("sync_invoices", () => {
 			handleSyncInvoices();
 		});
+
+		eventBus.on("submit_closing_pos", handleSubmitClosingPos);
 	}
 };
 

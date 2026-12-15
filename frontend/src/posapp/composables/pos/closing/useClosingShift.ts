@@ -2,6 +2,11 @@ import { ref } from "vue";
 
 declare const frappe: any;
 
+const translateMessage = (value: string) =>
+	typeof window !== "undefined" && typeof (window as any).__ === "function"
+		? (window as any).__(value)
+		: value;
+
 export function useClosingShift(eventBus: any) {
 	const closingDialog = ref(false);
 	const dialog_data = ref<any>({});
@@ -11,7 +16,7 @@ export function useClosingShift(eventBus: any) {
 	const submitting = ref(false);
 	const submitError = ref("");
 
-	const closeDialog = () => {
+	const resetAndCloseDialog = () => {
 		closingDialog.value = false;
 		overview.value = null;
 		overviewLoading.value = false;
@@ -19,8 +24,15 @@ export function useClosingShift(eventBus: any) {
 		submitError.value = "";
 	};
 
+	const closeDialog = () => {
+		if (submitting.value) {
+			return;
+		}
+		resetAndCloseDialog();
+	};
+
 	const onSubmitSuccess = () => {
-		closeDialog();
+		resetAndCloseDialog();
 	};
 
 	const onSubmitError = (message?: unknown) => {
@@ -28,7 +40,9 @@ export function useClosingShift(eventBus: any) {
 		submitError.value =
 			typeof message === "string" && message.trim()
 				? message.trim()
-				: "Unable to close POS shift. Please check the shift details and try again.";
+				: translateMessage(
+						"Unable to close POS shift. Please check the shift details and try again.",
+					);
 	};
 
 	if (eventBus && typeof eventBus.on === "function") {
@@ -305,7 +319,9 @@ export function useClosingShift(eventBus: any) {
 			isNaN(parseFloat(p.closing_amount_in_currency ?? p.closing_amount)),
 		);
 		if (invalid) {
-			submitError.value = "Please enter valid closing amounts for all payment methods.";
+			submitError.value = translateMessage(
+				"Please enter valid closing amounts for all payment methods.",
+			);
 			return false;
 		}
 		submitting.value = true;

@@ -1,3 +1,5 @@
+import json
+
 import frappe
 from frappe import _, DoesNotExistError
 from erpnext.accounts.doctype.pos_invoice_merge_log.pos_invoice_merge_log import (
@@ -175,9 +177,8 @@ def validate_closing_shift_consolidation_prereqs(closing_shift_doc):
     if not pos_invoices:
         return
 
-    posting_date = str(
-        frappe.utils.getdate(closing_shift_doc.get("posting_date") or frappe.utils.nowdate())
-    )[:10]
+    # ERPNext's validate_end_of_life compares end_of_life against today(), not posting_date.
+    today = str(frappe.utils.getdate(frappe.utils.nowdate()))[:10]
 
     blocked_items = frappe.db.sql(
         """
@@ -199,7 +200,7 @@ def validate_closing_shift_consolidation_prereqs(closing_shift_doc):
           )
         ORDER BY pii.item_code
         """,
-        {"invoices": tuple(pos_invoices), "posting_date": posting_date},
+        {"invoices": tuple(pos_invoices), "posting_date": today},
         as_dict=True,
     )
 
@@ -254,6 +255,48 @@ def validate_closing_shift_consolidation_prereqs(closing_shift_doc):
         )
 
 
+def _extract_log_entry_text(entry):
+    if isinstance(entry, dict):
+        return str(entry.get("message") or "")
+    if isinstance(entry, str):
+        text = entry.strip()
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                return text
+            if isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
+                return parsed["message"]
+        return text
+    return str(entry or "")
+
+
+def _normalize_message_text(value):
+    text = str(value or "").strip()
+    strip_html = getattr(getattr(frappe, "utils", None), "strip_html", None)
+    if callable(strip_html):
+        text = str(strip_html(text) or "").strip()
+    return text
+
+
+def _message_log_contains(detail):
+    target = _normalize_message_text(detail)
+    if not target:
+        return True
+    seen = []
+    for candidate in (
+        getattr(getattr(frappe, "local", None), "message_log", None),
+        getattr(frappe, "message_log", None),
+    ):
+        if isinstance(candidate, (list, tuple)):
+            seen.extend(candidate)
+    for entry in seen:
+        entry_text = _normalize_message_text(_extract_log_entry_text(entry))
+        if entry_text and (entry_text == target or target in entry_text):
+            return True
+    return False
+
+
 def consolidate_closing_shift_invoices(closing_shift_doc):
     if frappe.db.get_value(
         "POS Profile",
@@ -287,23 +330,17 @@ def consolidate_closing_shift_invoices(closing_shift_doc):
             for invoices in invoices_by_currency.values():
                 try:
                     consolidate_pos_invoices(pos_invoices=invoices)
-                except Exception as exc:
-                    # ERPNext's create_merge_logs pops frappe.message_log on failure when
-                    # closing_entry=None, leaving HTTP 417 with an empty _server_messages body.
-                    local_log = getattr(getattr(frappe, "local", None), "message_log", None)
-                    global_log = getattr(frappe, "message_log", None)
-                    if not local_log and not global_log:
-                        detail = str(exc).strip() or _(
-                            "Failed to consolidate POS Invoices for closing shift."
-                        )
-                        exc_cls = (
-                            type(exc)
-                            if isinstance(exc, frappe.ValidationError)
-                            else frappe.ValidationError
-                        )
-                        frappe.throw(
+                except frappe.ValidationError as exc:
+                    # ERPNext's create_merge_logs pops the latest entry from frappe.message_log
+                    # when closing_entry=None, leaving HTTP 417 without the validation reason
+                    # (or with only an earlier unrelated warning).
+                    detail = str(exc).strip() or _(
+                        "Failed to consolidate POS Invoices for closing shift."
+                    )
+                    if not _message_log_contains(detail):
+                        frappe.msgprint(
                             detail,
-                            exc=exc_cls,
                             title=_("Shift Consolidation Failed"),
+                            indicator="red",
                         )
                     raise

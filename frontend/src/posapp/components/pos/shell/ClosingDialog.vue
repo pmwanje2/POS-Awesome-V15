@@ -214,18 +214,20 @@ export default {
 			}
 		};
 
+		const handleOpenClosingDialog = (data) => {
+			submitting.value = false;
+			submitError.value = "";
+			closingDialog.value = true;
+			dialog_data.value = data;
+			fetchOverview(data.pos_opening_shift, pos_profile.value?.currency);
+		};
+
 		onMounted(() => {
 			headers.value = [...baseHeaders];
 			window.addEventListener("keydown", handleKeydown);
 
 			if (eventBus) {
-				eventBus.on("open_ClosingDialog", (data) => {
-					submitting.value = false;
-					submitError.value = "";
-					closingDialog.value = true;
-					dialog_data.value = data;
-					fetchOverview(data.pos_opening_shift, pos_profile.value?.currency);
-				});
+				eventBus.on("open_ClosingDialog", handleOpenClosingDialog);
 			} else {
 				console.error("ClosingDialog: eventBus not provided");
 			}
@@ -235,7 +237,7 @@ export default {
 			window.removeEventListener("keydown", handleKeydown);
 			dispose();
 			if (eventBus) {
-				eventBus.off("open_ClosingDialog");
+				eventBus.off("open_ClosingDialog", handleOpenClosingDialog);
 			}
 		});
 

@@ -724,6 +724,15 @@ export default {
 			eventBus,
 		});
 
+		const handleClosingShiftSubmitSuccess = () => {
+			shift.pos_profile.value = null;
+			shift.pos_opening_shift.value = null;
+		};
+
+		const handleOpenOpeningDialog = () => {
+			dialog.value = true;
+		};
+
 		onMounted(() => {
 			document.addEventListener("keydown", handlePosTabFocus, true);
 			if (typeof window !== "undefined" && "ResizeObserver" in window) {
@@ -732,9 +741,8 @@ export default {
 				});
 			}
 			if (eventBus) {
-				eventBus.on("submit_closing_pos", (data) => {
-					shift.submit_closing_pos(data);
-				});
+				eventBus.on("closing_shift_submit_success", handleClosingShiftSubmitSuccess);
+				eventBus.on("open_opening_dialog", handleOpenOpeningDialog);
 				eventBus.on("focus_additional_discount", focusAdditionalDiscountField);
 				eventBus.on("set_compact_panel", setCompactPanel);
 				eventBus.on("open_counter_item_search", openCounterItemSearch);
@@ -758,7 +766,8 @@ export default {
 				mobileDockObserver = null;
 			}
 			if (eventBus) {
-				eventBus.off("submit_closing_pos");
+				eventBus.off("closing_shift_submit_success", handleClosingShiftSubmitSuccess);
+				eventBus.off("open_opening_dialog", handleOpenOpeningDialog);
 				eventBus.off("focus_additional_discount", focusAdditionalDiscountField);
 				eventBus.off("set_compact_panel", setCompactPanel);
 				eventBus.off("open_counter_item_search", openCounterItemSearch);

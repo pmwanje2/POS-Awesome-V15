@@ -57,7 +57,6 @@ class POSClosingShift(Document):
                 title=_("Invalid Opening Entry"),
             )
         self.update_payment_reconciliation()
-        validate_closing_shift_consolidation_prereqs(self)
 
     def update_payment_reconciliation(self):
         # update the difference values in Payment Reconciliation child table
@@ -76,6 +75,9 @@ class POSClosingShift(Document):
                 d.closing_amount = flt(closing_currency * conversion_rate, precision)
                 d.difference_in_currency = closing_currency - expected_currency
             d.difference = +flt(d.closing_amount, precision) - flt(d.expected_amount, precision)
+
+    def before_submit(self):
+        validate_closing_shift_consolidation_prereqs(self)
 
     def on_submit(self):
         opening_entry = frappe.get_doc("POS Opening Shift", self.pos_opening_shift)

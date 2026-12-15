@@ -34,8 +34,17 @@ type ClosingShiftPreparationResponse = {
 	skipped_printed_invoices?: SkippedPrintedInvoice[];
 };
 
-const translateMessage = (value: string) =>
-	typeof window !== "undefined" && window.__ ? window.__(value) : value;
+const translateMessage = (value: string, args?: unknown[]) => {
+	if (typeof window !== "undefined" && typeof (window as any).__ === "function") {
+		return args ? (window as any).__(value, args) : (window as any).__(value);
+	}
+	if (!args) {
+		return value;
+	}
+	return value.replace(/\{(\d+)\}/g, (_match, index) =>
+		String(args[Number(index)] ?? ""),
+	);
+};
 
 export function buildSkippedClosingInvoicesPrompt(
 	skippedInvoices: SkippedPrintedInvoice[],
@@ -157,7 +166,8 @@ export function extractClosingShiftErrorMessage(error: unknown): string {
 		err?.exc_type;
 	if (typeof excType === "string" && excType.trim()) {
 		return translateMessage(
-			`Unable to close POS shift (${excType.trim()}). Please check the shift items and counts or ask a supervisor.`,
+			"Unable to close POS shift ({0}). Please check the shift items and counts or ask a supervisor.",
+			[excType.trim()],
 		);
 	}
 
@@ -347,46 +357,58 @@ export function usePosShift(
 					closing_shift: JSON.stringify(data),
 				},
 			)
-			.then((r: any) => {
-				console.log("Submit result", r);
-				if (r && r.message) {
-					pos_profile.value = null;
-					pos_opening_shift.value = null;
-					uiStore.posOpeningShift = null;
-					clearOpeningStorage();
-					useInvoiceStore().clear();
+			.then(
+				(r: any) => {
+					console.log("Submit result", r);
+					if (r && r.message) {
+						pos_profile.value = null;
+						pos_opening_shift.value = null;
+						uiStore.posOpeningShift = null;
+						toastStore.show({
+							title: translateMessage("POS Shift Closed"),
+							color: "success",
+						});
+						eventBus?.emit?.("closing_shift_submit_success", r.message);
+						try {
+							clearOpeningStorage();
+						} catch (cleanupErr) {
+							console.warn("Failed to clear opening storage after shift close", cleanupErr);
+						}
+						try {
+							useInvoiceStore().clear();
+						} catch (cleanupErr) {
+							console.warn("Failed to clear invoice store after shift close", cleanupErr);
+						}
+						Promise.resolve(check_opening_entry()).catch((refreshErr) => {
+							console.warn("Failed to refresh opening shift after close", refreshErr);
+						});
+						return r.message;
+					}
+					const fallback = translateMessage(
+						"Unable to close POS shift. The server returned an empty response.",
+					);
 					toastStore.show({
-						title: translateMessage("POS Shift Closed"),
-						color: "success",
+						title: translateMessage("Failed to close POS Shift"),
+						detail: fallback,
+						color: "error",
+						timeout: 8000,
 					});
-					eventBus?.emit?.("closing_shift_submit_success", r.message);
-					check_opening_entry();
-					return r.message;
-				}
-				const fallback = translateMessage(
-					"Unable to close POS shift. The server returned an empty response.",
-				);
-				toastStore.show({
-					title: translateMessage("Failed to close POS Shift"),
-					detail: fallback,
-					color: "error",
-					timeout: 8000,
-				});
-				eventBus?.emit?.("closing_shift_submit_error", fallback);
-				return null;
-			})
-			.catch((err: unknown) => {
-				console.error("Failed to submit closing shift", err);
-				const detail = extractClosingShiftErrorMessage(err);
-				toastStore.show({
-					title: translateMessage("Failed to close POS Shift"),
-					detail,
-					color: "error",
-					timeout: 8000,
-				});
-				eventBus?.emit?.("closing_shift_submit_error", detail);
-				return null;
-			});
+					eventBus?.emit?.("closing_shift_submit_error", fallback);
+					return null;
+				},
+				(err: unknown) => {
+					console.error("Failed to submit closing shift", err);
+					const detail = extractClosingShiftErrorMessage(err);
+					toastStore.show({
+						title: translateMessage("Failed to close POS Shift"),
+						detail,
+						color: "error",
+						timeout: 8000,
+					});
+					eventBus?.emit?.("closing_shift_submit_error", detail);
+					return null;
+				},
+			);
 	}
 
 	return {
