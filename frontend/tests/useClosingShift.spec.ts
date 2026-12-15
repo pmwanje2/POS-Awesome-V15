@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { useClosingShift } from "../src/posapp/composables/pos/closing/useClosingShift";
 
@@ -53,6 +55,10 @@ describe("useClosingShift submission lifecycle", () => {
 
 		// Duplicate submit while request is in flight must be ignored
 		expect(shift.submitDialog()).toBe(false);
+		// Closing while submitting must be ignored so reopening cannot trigger a concurrent submit
+		shift.closeDialog();
+		expect(shift.closingDialog.value).toBe(true);
+		expect((shift as any).submitting?.value).toBe(true);
 
 		// Backend failure keeps dialog open and surfaces exact reason
 		eventBus.emit("closing_shift_submit_error", "Item JB-000268 is disabled");
@@ -66,5 +72,19 @@ describe("useClosingShift submission lifecycle", () => {
 		eventBus.emit("closing_shift_submit_success", "POSA-CS-26-0000086");
 		expect(shift.closingDialog.value).toBe(false);
 		expect((shift as any).submitting?.value).toBe(false);
+	});
+
+	it("registers submit_closing_pos globally in DefaultLayout so closing works from any route", () => {
+		const layoutSrc = readFileSync(
+			resolve(__dirname, "../src/posapp/layouts/DefaultLayout.vue"),
+			"utf8",
+		);
+		const posSrc = readFileSync(
+			resolve(__dirname, "../src/posapp/components/pos/shell/Pos.vue"),
+			"utf8",
+		);
+		expect(layoutSrc).toContain('eventBus.on("submit_closing_pos"');
+		expect(layoutSrc).toContain("submit_closing_pos");
+		expect(posSrc).not.toContain('eventBus.on("submit_closing_pos"');
 	});
 });

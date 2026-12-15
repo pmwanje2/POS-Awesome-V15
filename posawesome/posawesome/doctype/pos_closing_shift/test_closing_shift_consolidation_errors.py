@@ -53,7 +53,13 @@ def _load_invoices_module():
         frappe_mod.local.message_log.append({"message": msg, "title": title})
         raise (exc or _ValidationError)(msg)
 
+    def _msgprint(msg, title=None, indicator=None, **kwargs):
+        frappe_mod.local.message_log.append(
+            {"message": msg, "title": title, "indicator": indicator}
+        )
+
     frappe_mod.throw = _throw
+    frappe_mod.msgprint = _msgprint
     frappe_mod.log_error = Mock()
     frappe_mod.db = types.SimpleNamespace(
         get_value=Mock(),
@@ -248,18 +254,115 @@ class TestClosingShiftConsolidationErrors(unittest.TestCase):
         self.assertEqual(frappe_mod.db.sql.call_count, 2)
 
     def test_pos_closing_shift_validate_invokes_consolidation_prereqs(self):
-        closing_shift_src = (
+        closing_shift_path = (
             REPO_ROOT
             / "posawesome"
             / "posawesome"
             / "doctype"
             / "pos_closing_shift"
             / "pos_closing_shift.py"
-        ).read_text(encoding="utf-8")
+        )
+        closing_shift_src = closing_shift_path.read_text(encoding="utf-8")
+        self.assertIn(
+            "def before_submit(self):",
+            closing_shift_src,
+            "POSClosingShift must define before_submit() for consolidation prereq checks",
+        )
         self.assertIn(
             "validate_closing_shift_consolidation_prereqs(self)",
-            closing_shift_src,
-            "POSClosingShift.validate() must invoke validate_closing_shift_consolidation_prereqs(self)",
+            closing_shift_src.split("def before_submit(self):", 1)[1].split("def on_submit(self):", 1)[0],
+            "POSClosingShift.before_submit() must invoke validate_closing_shift_consolidation_prereqs(self)",
+        )
+        self.assertNotIn(
+            "validate_closing_shift_consolidation_prereqs(self)",
+            closing_shift_src.split("def validate(self):", 1)[1].split("def update_payment_reconciliation", 1)[0],
+            "POSClosingShift.validate() must not block draft saves or double-run consolidation prereqs",
+        )
+
+    def test_validate_prereqs_checks_end_of_life_against_today_not_backdated_posting_date(self):
+        mod, frappe_mod, _ = _load_invoices_module()
+        frappe_mod.utils.nowdate = lambda: "2026-12-15"
+        closing_shift = _AttrDict(
+            pos_profile="REWARD ESSENTIALS POS",
+            posting_date="2026-12-10",
+            pos_transactions=[_AttrDict(pos_invoice="ACC-PSINV-2026-04010")],
+        )
+        frappe_mod.db.get_value.return_value = 1
+        frappe_mod.db.sql.return_value = []
+
+        mod.validate_closing_shift_consolidation_prereqs(closing_shift)
+
+        first_call_params = frappe_mod.db.sql.call_args_list[0].args[1]
+        self.assertEqual(
+            first_call_params["posting_date"],
+            "2026-12-15",
+            "end_of_life check must compare against today (nowdate), matching ERPNext validate_end_of_life",
+        )
+
+    def test_consolidate_does_not_relabel_non_validation_errors(self):
+        mod, frappe_mod, erpnext_merge = _load_invoices_module()
+        closing_shift = _AttrDict(
+            pos_profile="REWARD ESSENTIALS POS",
+            pos_transactions=[_AttrDict(pos_invoice="ACC-PSINV-2026-03991")],
+        )
+        frappe_mod.db.get_value.side_effect = [
+            1,
+            {
+                "pos_invoice": "ACC-PSINV-2026-03991",
+                "customer": "Walk-in Customer",
+                "is_return": 0,
+                "return_against": None,
+                "currency": "UGX",
+            },
+        ]
+
+        def _raise_type_error(pos_invoices=None):
+            frappe_mod.local.message_log.clear()
+            raise TypeError("'NoneType' object is not subscriptable")
+
+        erpnext_merge.consolidate_pos_invoices.side_effect = _raise_type_error
+
+        with self.assertRaises(TypeError):
+            mod.consolidate_closing_shift_invoices(closing_shift)
+
+        self.assertEqual(
+            frappe_mod.local.message_log,
+            [],
+            "Non-ValidationError faults must not be converted to user-facing message_log entries",
+        )
+
+    def test_consolidate_restores_validation_message_even_when_earlier_warning_exists_in_log(self):
+        mod, frappe_mod, erpnext_merge = _load_invoices_module()
+        closing_shift = _AttrDict(
+            pos_profile="REWARD ESSENTIALS POS",
+            pos_transactions=[_AttrDict(pos_invoice="ACC-PSINV-2026-03991")],
+        )
+        frappe_mod.db.get_value.side_effect = [
+            1,
+            {
+                "pos_invoice": "ACC-PSINV-2026-03991",
+                "customer": "Walk-in Customer",
+                "is_return": 0,
+                "return_against": None,
+                "currency": "UGX",
+            },
+        ]
+
+        def _raise_with_prior_warning(pos_invoices=None):
+            # Earlier non-blocking notice stays in message_log while ERPNext pops only the last entry
+            frappe_mod.local.message_log[:] = [{"message": "Rounding adjustment applied"}]
+            raise _ValidationError("Item JB-000268 is disabled")
+
+        erpnext_merge.consolidate_pos_invoices.side_effect = _raise_with_prior_warning
+
+        with self.assertRaises(_ValidationError) as ctx:
+            mod.consolidate_closing_shift_invoices(closing_shift)
+
+        self.assertIn("Item JB-000268 is disabled", str(ctx.exception))
+        messages = [entry.get("message", "") for entry in frappe_mod.local.message_log]
+        self.assertTrue(
+            any("Item JB-000268 is disabled" in m for m in messages),
+            f"Expected validation detail restored alongside prior warning, got: {messages}",
         )
 
 

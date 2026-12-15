@@ -177,14 +177,59 @@ describe("usePosShift closing warnings", () => {
 		);
 
 		const shift = usePosShift({ emit });
-		await shift.submit_closing_pos({ pos_opening_shift: "POSA-OS-26-0000060" });
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		const prevTranslate = (globalThis as any).window.__;
+		const translateSpy = vi.fn((text: string, args?: any[]) =>
+			Array.isArray(args)
+				? text.replace(/\{(\d+)\}/g, (_match, idx) => String(args[Number(idx)] ?? ""))
+				: text,
+		);
+		(globalThis as any).window.__ = translateSpy;
+		try {
+			await shift.submit_closing_pos({ pos_opening_shift: "POSA-OS-26-0000060" });
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		} finally {
+			(globalThis as any).window.__ = prevTranslate;
+		}
 
+		expect(translateSpy).toHaveBeenCalledWith(
+			"Unable to close POS shift ({0}). Please check the shift items and counts or ask a supervisor.",
+			["ValidationError"],
+		);
 		expect(toastStore.color).toBe("error");
 		expect(toastStore.text.toLowerCase()).toContain("close");
 		expect(emit).toHaveBeenCalledWith(
 			"closing_shift_submit_error",
 			expect.stringMatching(/close|validation/i),
 		);
+	});
+
+	it("does not misreport a post-close local cleanup error as a failed shift close", async () => {
+		const { useToastStore } = await import("../src/posapp/stores/toastStore");
+		const toastStore = useToastStore();
+		const emit = vi.fn();
+		vi.spyOn(console, "error").mockImplementation(() => undefined);
+		offlineState.clearOpeningStorage.mockImplementationOnce(() => {
+			throw new Error("IndexedDB quota exceeded");
+		});
+		(globalThis as any).frappe.call = vi.fn((method: string) => {
+			if (method.includes("submit_closing_shift")) {
+				return Promise.resolve({ message: "POSA-CS-26-0000086" });
+			}
+			return Promise.resolve({ message: null });
+		});
+
+		const shift = usePosShift({ emit });
+		await shift.submit_closing_pos({ pos_opening_shift: "POSA-OS-26-0000060" });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(emit).toHaveBeenCalledWith(
+			"closing_shift_submit_success",
+			"POSA-CS-26-0000086",
+		);
+		expect(emit).not.toHaveBeenCalledWith(
+			"closing_shift_submit_error",
+			expect.anything(),
+		);
+		expect(toastStore.color).toBe("success");
 	});
 });
