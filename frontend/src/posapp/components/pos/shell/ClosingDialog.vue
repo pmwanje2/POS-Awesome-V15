@@ -5,6 +5,17 @@
 
 			<v-card-text class="pa-0 white-background">
 				<v-container class="pa-6">
+					<v-alert
+						v-if="submitError"
+						type="error"
+						variant="tonal"
+						density="comfortable"
+						class="mb-4"
+						closable
+						@click:close="submitError = ''"
+					>
+						{{ submitError }}
+					</v-alert>
 					<v-row class="mb-6">
 						<v-col cols="12" class="pa-1">
 							<ShiftOverview
@@ -54,6 +65,7 @@
 				<v-btn
 					theme="dark"
 					@click="closeDialog"
+					:disabled="submitting"
 					class="pos-action-btn cancel-action-btn"
 					size="large"
 					elevation="2"
@@ -64,6 +76,8 @@
 				<v-btn
 					theme="dark"
 					@click="submitDialog"
+					:loading="submitting"
+					:disabled="submitting"
 					class="pos-action-btn submit-action-btn"
 					size="large"
 					elevation="2"
@@ -106,7 +120,10 @@ export default {
 			overview,
 			overviewLoading,
 			pos_profile,
+			submitting,
+			submitError,
 			closeDialog,
+			dispose,
 			fetchOverview,
 			submitDialog,
 		} = useClosingShift(eventBus);
@@ -197,16 +214,20 @@ export default {
 			}
 		};
 
+		const handleOpenClosingDialog = (data) => {
+			submitting.value = false;
+			submitError.value = "";
+			closingDialog.value = true;
+			dialog_data.value = data;
+			fetchOverview(data.pos_opening_shift, pos_profile.value?.currency);
+		};
+
 		onMounted(() => {
 			headers.value = [...baseHeaders];
 			window.addEventListener("keydown", handleKeydown);
 
 			if (eventBus) {
-				eventBus.on("open_ClosingDialog", (data) => {
-					closingDialog.value = true;
-					dialog_data.value = data;
-					fetchOverview(data.pos_opening_shift, pos_profile.value?.currency);
-				});
+				eventBus.on("open_ClosingDialog", handleOpenClosingDialog);
 			} else {
 				console.error("ClosingDialog: eventBus not provided");
 			}
@@ -214,8 +235,9 @@ export default {
 
 		onBeforeUnmount(() => {
 			window.removeEventListener("keydown", handleKeydown);
+			dispose();
 			if (eventBus) {
-				eventBus.off("open_ClosingDialog");
+				eventBus.off("open_ClosingDialog", handleOpenClosingDialog);
 			}
 		});
 
@@ -242,6 +264,8 @@ export default {
 			overview,
 			overviewLoading,
 			pos_profile,
+			submitting,
+			submitError,
 			closeDialog,
 			fetchOverview,
 			submitDialog,

@@ -24,6 +24,7 @@ from posawesome.posawesome.doctype.pos_closing_shift.closing_processing.invoices
     delete_draft_invoices,
     _set_closing_entry_invoices,
     _clear_closing_entry_invoices,
+    validate_closing_shift_consolidation_prereqs,
     consolidate_closing_shift_invoices,
 )
 
@@ -74,6 +75,9 @@ class POSClosingShift(Document):
                 d.closing_amount = flt(closing_currency * conversion_rate, precision)
                 d.difference_in_currency = closing_currency - expected_currency
             d.difference = +flt(d.closing_amount, precision) - flt(d.expected_amount, precision)
+
+    def before_submit(self):
+        validate_closing_shift_consolidation_prereqs(self)
 
     def on_submit(self):
         opening_entry = frappe.get_doc("POS Opening Shift", self.pos_opening_shift)

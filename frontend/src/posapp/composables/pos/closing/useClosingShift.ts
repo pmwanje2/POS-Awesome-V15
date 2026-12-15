@@ -2,17 +2,59 @@ import { ref } from "vue";
 
 declare const frappe: any;
 
+const translateMessage = (value: string) =>
+	typeof window !== "undefined" && typeof (window as any).__ === "function"
+		? (window as any).__(value)
+		: value;
+
 export function useClosingShift(eventBus: any) {
 	const closingDialog = ref(false);
 	const dialog_data = ref<any>({});
 	const overview = ref<any>(null);
 	const overviewLoading = ref(false);
 	const pos_profile = ref("");
+	const submitting = ref(false);
+	const submitError = ref("");
 
-	const closeDialog = () => {
+	const resetAndCloseDialog = () => {
 		closingDialog.value = false;
 		overview.value = null;
 		overviewLoading.value = false;
+		submitting.value = false;
+		submitError.value = "";
+	};
+
+	const closeDialog = () => {
+		if (submitting.value) {
+			return;
+		}
+		resetAndCloseDialog();
+	};
+
+	const onSubmitSuccess = () => {
+		resetAndCloseDialog();
+	};
+
+	const onSubmitError = (message?: unknown) => {
+		submitting.value = false;
+		submitError.value =
+			typeof message === "string" && message.trim()
+				? message.trim()
+				: translateMessage(
+						"Unable to close POS shift. Please check the shift details and try again.",
+					);
+	};
+
+	if (eventBus && typeof eventBus.on === "function") {
+		eventBus.on("closing_shift_submit_success", onSubmitSuccess);
+		eventBus.on("closing_shift_submit_error", onSubmitError);
+	}
+
+	const dispose = () => {
+		if (eventBus && typeof eventBus.off === "function") {
+			eventBus.off("closing_shift_submit_success", onSubmitSuccess);
+			eventBus.off("closing_shift_submit_error", onSubmitError);
+		}
 	};
 
 	const fetchOverview = (
@@ -266,6 +308,9 @@ export function useClosingShift(eventBus: any) {
 	};
 
 	const submitDialog = () => {
+		if (submitting.value) {
+			return false;
+		}
 		const payments =
 			dialog_data.value.payment_reconciliation ||
 			dialog_data.value.payments ||
@@ -274,12 +319,18 @@ export function useClosingShift(eventBus: any) {
 			isNaN(parseFloat(p.closing_amount_in_currency ?? p.closing_amount)),
 		);
 		if (invalid) {
+			submitError.value = translateMessage(
+				"Please enter valid closing amounts for all payment methods.",
+			);
 			return false;
 		}
+		submitting.value = true;
+		submitError.value = "";
 		if (eventBus) {
 			eventBus.emit("submit_closing_pos", dialog_data.value);
+		} else {
+			submitting.value = false;
 		}
-		closingDialog.value = false;
 		return true;
 	};
 
@@ -289,7 +340,10 @@ export function useClosingShift(eventBus: any) {
 		overview,
 		overviewLoading,
 		pos_profile,
+		submitting,
+		submitError,
 		closeDialog,
+		dispose,
 		fetchOverview,
 		submitDialog,
 	};
