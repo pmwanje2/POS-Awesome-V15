@@ -1730,6 +1730,34 @@ class TestManualPostingDatePreservation(unittest.TestCase):
 
         self.assertEqual(result["name"], "ACC-SINV-0001")
 
+    def test_a_cancelled_sale_does_not_become_a_new_draft(self):
+        cancelled = self._build_invoice_doc(
+            name="ACC-SINV-0001", docstatus=2, posa_client_request_id="sale-1"
+        )
+        self.addCleanup(
+            setattr,
+            self.creation,
+            "find_invoice_by_client_request_id",
+            self.creation.find_invoice_by_client_request_id,
+        )
+        self.creation.find_invoice_by_client_request_id = lambda *_args, **_scope: cancelled
+        self.creation.frappe.get_doc = Mock(side_effect=AssertionError("a new draft was made"))
+
+        with self.assertRaisesRegex(Exception, "cancelled on the server"):
+            self.creation.update_invoice(
+                json.dumps(
+                    {
+                        "doctype": "Sales Invoice",
+                        "pos_profile": "Main POS",
+                        "company": "Test Company",
+                        "customer": "CUST-0001",
+                        "posa_client_request_id": "sale-1",
+                        "items": [],
+                        "payments": [],
+                    }
+                )
+            )
+
     def test_offline_sale_with_an_unreadable_time_is_still_accepted(self):
         self.assertEqual(
             self._send_offline_sale(_posa_offline_created_at="yesterday"),
@@ -2379,6 +2407,88 @@ class TestInvoiceIdempotency(unittest.TestCase):
         self.assertEqual(result["status"], 1)
         self.assertTrue(result["replayed"])
         self.creation.get_active_terminal_cashier.assert_not_called()
+
+    def _retry_cancelled_sale(self, *, known_by_invoice, ledger_state):
+        """Send a sale again whose invoice was cancelled on the server."""
+        invoice_doc = FakeDoc(
+            doctype="Sales Invoice",
+            name="ACC-SINV-CANCELLED-0001",
+            docstatus=2,
+            pos_profile="Main POS",
+            company="Test Company",
+        )
+        ledger_doc = ledger_state and FakeDoc(
+            doctype="POS Invoice Submission Ledger",
+            name="ledger-cancelled-001",
+            client_request_id="cancelled-001",
+            company="Test Company",
+            pos_profile="Main POS",
+            document_type="Sales Invoice",
+            invoice_name=invoice_doc.name,
+            state=ledger_state,
+            request_data="{}",
+        )
+
+        def get_value(doctype, filters=None, fieldname=None, **kwargs):
+            if doctype == "POS Invoice Submission Ledger":
+                return ledger_doc and ledger_doc.name
+            if doctype == "Sales Invoice" and isinstance(filters, dict):
+                return invoice_doc.name if known_by_invoice else None
+            return 0
+
+        self.creation.frappe.db.get_value = get_value
+        self.creation.frappe.db.exists = (
+            lambda doctype, name: doctype == "Sales Invoice" and name == invoice_doc.name
+        )
+        self.creation.frappe.get_doc = lambda doctype, _name: (
+            ledger_doc if doctype == "POS Invoice Submission Ledger" else invoice_doc
+        )
+        self.creation.frappe.get_value = lambda *args, **kwargs: 0
+        self.creation.update_invoice = Mock(side_effect=AssertionError("a second invoice was made"))
+        self.addCleanup(
+            setattr,
+            self.creation,
+            "_get_or_create_submission_ledger",
+            self.creation._get_or_create_submission_ledger,
+        )
+        self.creation._get_or_create_submission_ledger = Mock(return_value=(None, False))
+        self.creation._validate_invoice_opening_shift = Mock(return_value=None)
+
+        return self.creation.submit_invoice(
+            json.dumps(
+                {
+                    "doctype": "Sales Invoice",
+                    "pos_profile": "Main POS",
+                    "company": "Test Company",
+                    "customer": "CUST-0001",
+                    "items": [],
+                    "payments": [],
+                    "posa_client_request_id": "cancelled-001",
+                }
+            ),
+            json.dumps({}),
+            submit_in_background=0,
+        )
+
+    def test_a_retry_of_a_cancelled_sale_never_makes_a_second_invoice(self):
+        for case in (
+            {"known_by_invoice": True, "ledger_state": None},
+            {"known_by_invoice": True, "ledger_state": "DRAFT_CREATED"},
+            {"known_by_invoice": True, "ledger_state": "FAILED"},
+            {"known_by_invoice": False, "ledger_state": "FAILED"},
+            {"known_by_invoice": True, "ledger_state": "POST_SUBMIT_DONE"},
+            {"known_by_invoice": False, "ledger_state": "POST_SUBMIT_DONE"},
+        ):
+            with self.subTest(**case):
+                result = self._retry_cancelled_sale(**case)
+
+                self.assertEqual(result["name"], "ACC-SINV-CANCELLED-0001")
+                self.assertEqual(result["docstatus"], 2)
+                self.assertTrue(result["replayed"])
+                self.assertIn("cancelled on the server", result["message"])
+                # The shift of the sale may be closed by now.
+                shift_check = self.creation._validate_invoice_opening_shift.call_args.kwargs
+                self.assertEqual(shift_check, {"allow_closed_replay": True, "required": False})
 
     def test_submit_retry_does_not_turn_failed_post_submit_ledger_into_success(self):
         ledger_doc = FakeDoc(
