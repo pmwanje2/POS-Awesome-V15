@@ -14,7 +14,7 @@ vi.mock("../src/posapp/composables/core/useRtl", () => ({
 }));
 
 vi.mock("../src/offline/index", () => ({
-	forceClearAllCache: vi.fn(async () => undefined),
+	clearCacheKeepingWaitingWork: vi.fn(async () => ""),
 	isOffline: vi.fn(() => false),
 }));
 
@@ -25,7 +25,7 @@ vi.mock("../src/utils/clearAllCaches", () => ({
 import Navbar from "../src/posapp/components/Navbar.vue";
 import StatusIndicator from "../src/posapp/components/navbar/StatusIndicator.vue";
 import { useEmployeeStore } from "../src/posapp/stores/employeeStore";
-import { forceClearAllCache } from "../src/offline/index";
+import { clearCacheKeepingWaitingWork } from "../src/offline/index";
 import { clearAllCaches } from "../src/utils/clearAllCaches";
 
 describe("Navbar supervisor access", () => {
@@ -310,7 +310,7 @@ describe("Navbar supervisor access", () => {
 
 	it("shows the reason long enough to read when clearing is refused", async () => {
 		(
-			forceClearAllCache as unknown as ReturnType<typeof vi.fn>
+			clearCacheKeepingWaitingWork as unknown as ReturnType<typeof vi.fn>
 		).mockRejectedValueOnce(new Error("2 sales are waiting. Nothing was deleted."));
 		vi.mocked(clearAllCaches).mockClear();
 		vi.spyOn(console, "error").mockImplementation(() => {});
@@ -337,6 +337,37 @@ describe("Navbar supervisor access", () => {
 		);
 		const shown = show.mock.calls.at(-1)?.[0] as { timeout?: number };
 		expect(shown.timeout).toBeGreaterThanOrEqual(10_000);
+	});
+
+	it.each([
+		["keeps the stored sales and says so", "2 sales were kept.", true],
+		["clears everything when nothing is waiting", "", false],
+	])("%s", async (_case, kept, keepsStorage) => {
+		vi.useFakeTimers();
+		vi.mocked(clearCacheKeepingWaitingWork).mockResolvedValueOnce(kept);
+		vi.mocked(clearAllCaches).mockClear();
+		const wrapper = shallowMount(Navbar, {
+			props: { posProfile: { name: "Main POS" } },
+			global: {
+				mocks: {
+					__: (value: string) => value,
+					$theme: { isDark: { value: false } },
+				},
+			},
+		});
+		const show = vi.spyOn((wrapper.vm as any).toastStore, "show");
+
+		await (wrapper.vm as any).clearCache();
+		vi.clearAllTimers();
+		vi.useRealTimers();
+
+		const [options] = vi.mocked(clearAllCaches).mock.lastCall!;
+		expect(options?.skipStorage ?? []).toEqual(
+			keepsStorage ? ["indexedDB", "localStorage"] : [],
+		);
+		const [message] = show.mock.lastCall as any[];
+		expect(message.detail ?? "").toBe(kept);
+		expect(message.color).toBe(keepsStorage ? "warning" : "success");
 	});
 
 	it("fails closed and marks the server lock pending when lock persistence fails", async () => {

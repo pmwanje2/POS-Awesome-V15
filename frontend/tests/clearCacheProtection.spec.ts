@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	clearAllCache,
+	clearCacheKeepingWaitingWork,
 	db,
 	enqueueInvoiceOutboxEntry,
 	forceClearAllCache,
@@ -251,5 +252,73 @@ describe("clearing the browser cache keeps work the server does not have", () =>
 		await pruneOfflineStorage();
 
 		expect(await db.table("invoice_outbox").count()).toBe(1);
+	});
+
+	describe("Clear Cache in the menu", () => {
+		const SYNC_STATE = "posa_sync_state::items";
+
+		async function clearFromMenu() {
+			const kept = await clearCacheKeepingWaitingWork();
+			await clearAllCaches({
+				confirmBeforeClear: false,
+				skipStorage: kept ? ["indexedDB", "localStorage"] : [],
+			});
+			if (!db.isOpen()) await db.open();
+			return kept;
+		}
+
+		beforeEach(async () => {
+			await db.table("items").put({ item_code: "ITEM-1" });
+			await db.table("sync_state").put({ key: SYNC_STATE });
+			localStorage.setItem(SYNC_STATE, "{}");
+			localStorage.setItem("posa_marker", "1");
+		});
+
+		it.each(["pending", "syncing", "failed", "dead_letter"])(
+			"clears the rest and keeps a sale with the status %s",
+			async (status) => {
+				await db.table("write_queue").put(saleRow(status, "req-1"));
+				persistInvoiceIntentJournal(sale("req-2"));
+				const queue = await db.table("write_queue").toArray();
+
+				const kept = await clearFromMenu();
+
+				expect(await db.table("write_queue").toArray()).toEqual(queue);
+				expect(
+					localStorage.getItem("posa_invoice_intent_req-2"),
+				).toBeTruthy();
+				expect(await db.table("items").count()).toBe(0);
+				// Otherwise the till would ask for changes only, not for all items.
+				expect(await db.table("sync_state").count()).toBe(0);
+				expect(localStorage.getItem(SYNC_STATE)).toBeNull();
+				expect(kept).toContain("2 sales");
+				expect(kept).toContain("They were kept.");
+				expect(kept).toContain("Sync Offline Sales");
+				expect(kept).not.toContain("Nothing was deleted");
+			},
+		);
+
+		it("clears everything when nothing is waiting", async () => {
+			await db.table("write_queue").put(saleRow("synced", "req-1"));
+
+			expect(await clearFromMenu()).toBe("");
+
+			expect(await db.table("write_queue").count()).toBe(0);
+			expect(await db.table("items").count()).toBe(0);
+			expect(localStorage.getItem("posa_marker")).toBeNull();
+		});
+
+		it("deletes nothing when the queue cannot be read", async () => {
+			vi.spyOn(db, "table").mockImplementationOnce(() => {
+				throw new Error("unreadable");
+			});
+
+			await expect(clearFromMenu()).rejects.toThrow(
+				/nothing was deleted/i,
+			);
+
+			expect(await db.table("items").count()).toBe(1);
+			expect(localStorage.getItem("posa_marker")).toBe("1");
+		});
 	});
 });
