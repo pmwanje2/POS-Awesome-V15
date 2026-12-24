@@ -43,7 +43,7 @@ export function isTerminalLocked(error: any): boolean {
 function isSignedOut(error: any): boolean {
 	const answer = error?.responseJSON;
 	return (
-		[400, 401].includes(error?.status) ||
+		error?.status === 401 ||
 		Boolean(answer?.session_expired) ||
 		SIGNED_OUT_ERRORS.has(answer?.exc_type) ||
 		/session expired/i.test(getServerReason(error))
