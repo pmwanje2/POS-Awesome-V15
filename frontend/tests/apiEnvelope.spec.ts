@@ -137,6 +137,24 @@ describe("api envelope handling", () => {
 			});
 		});
 
+		it("recognises a locked till in every language", async () => {
+			failWith({
+				status: 403,
+				statusText: "Forbidden",
+				responseJSON: {
+					exc_type: "TerminalLockedError",
+					_server_messages: messages("Diese Kasse ist gesperrt."),
+				},
+			});
+
+			await expect(api.callEnvelope("pos.test")).resolves.toMatchObject({
+				error: {
+					code: "TERMINAL_LOCKED",
+					message: "Diese Kasse ist gesperrt.",
+				},
+			});
+		});
+
 		it("gives the reason of a refusal", async () => {
 			const answer = {
 				exc_type: "ValidationError",

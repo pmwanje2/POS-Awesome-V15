@@ -133,11 +133,40 @@ class TestTerminalState(unittest.TestCase):
         ):
             terminal_state.activate_verified_cashier(self.profile, "cashier@example.com")
             locked = terminal_state.lock_authorized_terminal(self.profile)
-            with self.assertRaisesRegex(PermissionError, "terminal is locked"):
+            with self.assertRaisesRegex(
+                terminal_state.TerminalLockedError, "terminal is locked"
+            ):
                 terminal_state.get_active_terminal_cashier("Main POS")
 
         self.assertTrue(locked["locked"])
         self.assertEqual(locked["active_cashier"], "cashier@example.com")
+
+    def test_unlocked_terminal_without_cashier_is_refused_like_a_locked_one(self):
+        with (
+            patch.object(terminal_state, "frappe", self.fake_frappe),
+            patch.object(
+                terminal_state,
+                "get_authorized_pos_profile",
+                return_value=self.profile,
+            ),
+            patch.object(
+                terminal_state,
+                "get_authenticated_pos_user",
+                return_value="cashier@example.com",
+            ),
+        ):
+            with self.assertRaises(terminal_state.TerminalLockedError):
+                terminal_state.get_active_terminal_cashier(
+                    "Main POS", require_unlocked=False
+                )
+
+    def test_refusal_of_a_locked_terminal_stays_a_permission_error(self):
+        self.assertTrue(
+            issubclass(
+                terminal_state.TerminalLockedError,
+                terminal_state.frappe.PermissionError,
+            )
+        )
 
     def test_accessor_returns_only_server_verified_cashier(self):
         authorize = Mock(return_value=self.profile)

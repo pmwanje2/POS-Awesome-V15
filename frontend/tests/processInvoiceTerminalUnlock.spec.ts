@@ -22,6 +22,16 @@ const terminalLockedError = {
 	},
 };
 
+const lockedInAnotherLanguage = {
+	status: 403,
+	responseJSON: {
+		exc_type: "TerminalLockedError",
+		_server_messages: JSON.stringify([
+			JSON.stringify({ message: "Diese Kasse ist gesperrt." }),
+		]),
+	},
+};
+
 const createContext = () => ({
 	invoiceType: "Invoice",
 	pos_profile: { name: "Main POS", currency: "PKR" },
@@ -58,28 +68,34 @@ describe("process_invoice terminal unlock recovery", () => {
 		vi.unstubAllGlobals();
 	});
 
-	it("opens the cashier PIN flow and retries payment preparation after unlock", async () => {
-		const context = createContext();
-		context.employeeStore.requestTerminalUnlock.mockResolvedValue(true);
-		(globalThis as any).frappe.call
-			.mockRejectedValueOnce(terminalLockedError)
-			.mockResolvedValueOnce({
-				message: {
-					doctype: "Sales Invoice",
-					name: "ACC-SINV-0001",
-					posting_date: "2026-09-02",
-				},
-			});
+	it.each([
+		["in English", terminalLockedError],
+		["in another language", lockedInAnotherLanguage],
+	])(
+		"opens the cashier PIN flow and retries payment preparation after unlock (%s)",
+		async (_, refusal) => {
+			const context = createContext();
+			context.employeeStore.requestTerminalUnlock.mockResolvedValue(true);
+			(globalThis as any).frappe.call
+				.mockRejectedValueOnce(refusal)
+				.mockResolvedValueOnce({
+					message: {
+						doctype: "Sales Invoice",
+						name: "ACC-SINV-0001",
+						posting_date: "2026-09-02",
+					},
+				});
 
-		const result = await process_invoice(context);
+			const result = await process_invoice(context);
 
-		expect(
-			context.employeeStore.requestTerminalUnlock,
-		).toHaveBeenCalledOnce();
-		expect((globalThis as any).frappe.call).toHaveBeenCalledTimes(2);
-		expect(result).toMatchObject({ name: "ACC-SINV-0001" });
-		expect(context.toastStore.show).not.toHaveBeenCalled();
-	});
+			expect(
+				context.employeeStore.requestTerminalUnlock,
+			).toHaveBeenCalledOnce();
+			expect((globalThis as any).frappe.call).toHaveBeenCalledTimes(2);
+			expect(result).toMatchObject({ name: "ACC-SINV-0001" });
+			expect(context.toastStore.show).not.toHaveBeenCalled();
+		},
+	);
 
 	it("stops cleanly when the cashier cancels the PIN dialog", async () => {
 		const context = createContext();

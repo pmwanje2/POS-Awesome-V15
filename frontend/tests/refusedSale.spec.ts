@@ -30,6 +30,10 @@ import { useSyncStore } from "../src/posapp/stores/syncStore";
 const SUBMIT = "posawesome.posawesome.api.invoices.submit_invoice";
 const SAVE_DRAFT = "posawesome.posawesome.api.invoices.update_invoice";
 const LOCKED = "This POS terminal is locked. Verify a cashier PIN to continue.";
+/** The server says it in its own language. Only the type is always the same. */
+const LOCKED_ANSWER = failedCall(403, "Diese Kasse ist gesperrt.", {
+	exc_type: "TerminalLockedError",
+});
 const REASON = "Batch B-1 of Item 1 has expired.";
 
 /** What a failed frappe.call rejects with. */
@@ -480,7 +484,8 @@ describe("a waiting sale the server does not accept", () => {
 	});
 
 	it.each([
-		["the till is locked", failedCall(403, LOCKED)],
+		["the till is locked", LOCKED_ANSWER],
+		["the till is locked (text only)", failedCall(403, LOCKED)],
 		["the connection is lost", failedCall(0)],
 		["the web server cannot reach the application", failedCall(502)],
 		["a network sign-in page answers", { status: 200 } as any],
@@ -499,6 +504,29 @@ describe("a waiting sale the server does not accept", () => {
 		server.failure = null;
 		await syncOfflineInvoices();
 		expect(server.documents.get("sale-1")?.docstatus).toBe(1);
+	});
+
+	it("stops at the first sale when the server says that the till is locked", async () => {
+		await makeSale("sale-1");
+		await makeSale("sale-2");
+		await makeSale("sale-3");
+		server.failure = LOCKED_ANSWER;
+
+		const result = await syncOfflineInvoices();
+
+		expect(server.calls(SUBMIT)).toBe(1);
+		expect(result).toMatchObject({ locked: true, pending: 3, synced: 0 });
+		const rows = await db.table("write_queue").toArray();
+		expect(rows.map((row) => [row.status, row.retry_count])).toEqual([
+			["pending", 0],
+			["pending", 0],
+			["pending", 0],
+		]);
+
+		server.failure = null;
+		await syncOfflineInvoices({ automatic: true });
+		expect(server.calls(SUBMIT)).toBe(4);
+		expect(getOfflineInvoices()).toHaveLength(0);
 	});
 
 	it.each(SERVER_TROUBLE)(

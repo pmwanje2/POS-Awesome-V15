@@ -113,8 +113,7 @@ describe(
 				if (request?.method === SUBMIT && server.locked) {
 					throw {
 						status: 403,
-						message:
-							"This POS terminal is locked. Verify a cashier PIN to continue.",
+						responseJSON: { exc_type: "TerminalLockedError" },
 					};
 				}
 				return { message: {} };
@@ -262,6 +261,45 @@ describe(
 			await waitSomeTime();
 			expect(submittedSales()).toHaveLength(1);
 			expect(navbar().props("pendingInvoices")).toBe(0);
+		});
+
+		it("asks for the PIN when only the server knows that the till is locked", async () => {
+			await openTill();
+			await toggleOffline();
+			await makeSale();
+			server.locked = true;
+
+			await toggleOffline();
+
+			await until(() => expect(useEmployeeStore().isLocked).toBe(true));
+			await waitSomeTime();
+			expect(submittedSales()).toHaveLength(1);
+			expect(messages().join("\n")).toContain("the till is locked");
+			// This dialog is about waiting sales, not about the sale on the screen.
+			expect(useEmployeeStore().invoiceUnlockPending).toBe(false);
+
+			server.locked = false;
+			enterPin();
+
+			await until(() => expect(submittedSales()).toHaveLength(2));
+			await until(() =>
+				expect(navbar().props("pendingInvoices")).toBe(0),
+			);
+			await waitSomeTime();
+			expect(submittedSales()).toHaveLength(2);
+		});
+
+		it("asks for the PIN as well when a screen started the sync", async () => {
+			await openTill();
+			await toggleOffline();
+			await makeSale();
+			server.locked = true;
+			setManualOffline(false);
+
+			await useSyncStore().syncPendingInvoices();
+
+			expect(useEmployeeStore().isLocked).toBe(true);
+			expect(messages().join("\n")).toContain("the till is locked");
 		});
 
 		it("shows the warning across the screen until the sales can be sent again", async () => {
