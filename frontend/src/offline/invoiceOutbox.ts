@@ -37,8 +37,8 @@ export interface InvoiceOutboxEntry {
 }
 
 const TABLE = "invoice_outbox";
-/** Sales that this page is submitting right now. */
-const intentsOfThisPage = new Set<string>();
+/** Longer than the till waits for an answer, so a younger copy may still be on its way. */
+const ANSWER_DUE_MS = 2 * 60 * 1_000;
 const JOURNAL_PREFIX = "posa_invoice_intent_";
 const MAX_RETRY_COUNT = 5;
 const INITIAL_BACKOFF_MS = 5_000;
@@ -108,7 +108,6 @@ export function persistInvoiceIntentJournal(entry: AnyRecord) {
 	if (!clientRequestId) {
 		throw new Error("Invoice intent journal requires a client_request_id");
 	}
-	intentsOfThisPage.add(clientRequestId);
 	if (typeof localStorage !== "undefined") {
 		localStorage.setItem(
 			journalKey(clientRequestId),
@@ -219,11 +218,13 @@ export async function removeInvoiceOutboxEntry(clientRequestId: string) {
 		.equals(normalizedId)
 		.delete();
 	removeInvoiceIntentJournal(normalizedId);
-	intentsOfThisPage.delete(normalizedId);
 	return deleted;
 }
 
-/** Copies of online sales that an earlier start left behind. */
+/**
+ * Copies of online sales whose answer never came. A young copy is left alone, because
+ * this or another tab may still be sending the sale.
+ */
 export async function getLeftoverInvoiceCopies() {
 	await ensureOutboxReady();
 	const rows = (await db
@@ -233,7 +234,10 @@ export async function getLeftoverInvoiceCopies() {
 	return rows.filter(
 		(row) =>
 			row.status !== "acknowledged" &&
-			!intentsOfThisPage.has(row.client_request_id),
+			!(
+				Math.abs(Date.now() - Date.parse(row.updated_at)) <
+				ANSWER_DUE_MS
+			),
 	);
 }
 

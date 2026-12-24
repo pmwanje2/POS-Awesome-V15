@@ -270,6 +270,7 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 		submissionDoc: any,
 		type: string,
 		profile: any,
+		beforeNextTry: () => Promise<unknown>,
 	) => {
 		while (true) {
 			try {
@@ -305,6 +306,7 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				if (!unlocked) {
 					return TERMINAL_UNLOCK_CANCELLED;
 				}
+				await beforeNextTry();
 			}
 		}
 	};
@@ -1179,6 +1181,17 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				? { data, invoice: submissionDoc }
 				: null;
 		let intentSaved: Promise<unknown> | null = null;
+		/** The time of the copy tells the other tabs that this sale is on its way. */
+		const saveIntent = () => {
+			if (!intent) return null;
+			persistInvoiceIntentJournal(intent);
+			return enqueueInvoiceOutboxEntry(intent).catch((error) => {
+				console.warn(
+					"Invoice intent remains in the synchronous recovery journal",
+					error,
+				);
+			});
+		};
 		/** The copy is only for the time without an answer. */
 		const forgetIntent = async () => {
 			if (!intentSaved) return;
@@ -1198,17 +1211,7 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				if (intent && gotNoAnswer(error)) return await saveOnThisTill();
 				throw error;
 			}
-			if (intent) {
-				persistInvoiceIntentJournal(intent);
-				intentSaved = enqueueInvoiceOutboxEntry(intent).catch(
-					(error) => {
-						console.warn(
-							"Invoice intent remains in the synchronous recovery journal",
-							error,
-						);
-					},
-				);
-			}
+			intentSaved = saveIntent();
 			if (typeof window !== "undefined") {
 				window.dispatchEvent(
 					new CustomEvent("posa:invoice-submit-dispatched", {
@@ -1224,6 +1227,7 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				submissionDoc,
 				type,
 				profile,
+				async () => await saveIntent(),
 			);
 			if (submissionResult === TERMINAL_UNLOCK_CANCELLED) {
 				await forgetIntent();
