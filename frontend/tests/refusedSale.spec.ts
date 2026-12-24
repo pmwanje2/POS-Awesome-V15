@@ -1,0 +1,303 @@
+// @vitest-environment jsdom
+
+import "fake-indexeddb/auto";
+
+import { shallowMount } from "@vue/test-utils";
+import { defineComponent, h, nextTick } from "vue";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+	db,
+	enqueueInvoiceOutboxEntry,
+	getOfflineInvoices,
+	getPendingOfflineInvoiceCount,
+	initPromise,
+	memory,
+	saveOfflineCashMovement,
+	saveOfflineInvoice,
+	syncOfflineCashMovements,
+	syncOfflineInvoices,
+} from "../src/offline/index";
+import { syncInvoiceOutboxResource } from "../src/offline/invoiceOutbox";
+import OfflineInvoicesDialog from "../src/posapp/components/OfflineInvoices.vue";
+import { useQueueMetrics } from "../src/posapp/composables/runtime/useQueueMetrics";
+
+const SUBMIT = "posawesome.posawesome.api.invoices.submit_invoice";
+const SAVE_DRAFT = "posawesome.posawesome.api.invoices.update_invoice";
+const LOCKED = "This POS terminal is locked. Verify a cashier PIN to continue.";
+const REASON = "Batch B-1 of Item 1 has expired.";
+
+/** What a failed frappe.call rejects with. */
+function failedCall(status: number, message?: string) {
+	return {
+		status,
+		responseJSON: message
+			? {
+					_server_messages: JSON.stringify([
+						JSON.stringify({ message: `<b>${message}</b>` }),
+					]),
+				}
+			: undefined,
+	};
+}
+
+type Document = { name: string; docstatus: number };
+
+/** Keeps one document per request ID, like the real server. */
+function createServer() {
+	const documents = new Map<string, Document>();
+	const server = {
+		documents,
+		failure: null as ReturnType<typeof failedCall> | null,
+		draftFailure: null as ReturnType<typeof failedCall> | null,
+		call: vi.fn(async ({ method, args }: any) => {
+			if (method === SUBMIT) {
+				if (server.failure) throw server.failure;
+				const id = args.invoice.posa_client_request_id;
+				const document = documents.get(id) || {
+					name: `INV-${documents.size + 1}`,
+					docstatus: 0,
+				};
+				document.docstatus = 1;
+				documents.set(id, document);
+				return { message: document };
+			}
+			if (method === SAVE_DRAFT) {
+				if (server.draftFailure) throw server.draftFailure;
+				const id = args.data.posa_client_request_id;
+				if (documents.has(id)) throw failedCall(409, "Duplicate entry");
+				const document = {
+					name: `INV-${documents.size + 1}`,
+					docstatus: 0,
+				};
+				documents.set(id, document);
+				return { message: document };
+			}
+			if (server.failure) throw server.failure;
+			return { message: {} };
+		}),
+		calls: (method: string) =>
+			server.call.mock.calls.filter(
+				([request]) => request.method === method,
+			).length,
+	};
+	return server;
+}
+
+function makeSale(id = "sale-1") {
+	return saveOfflineInvoice({
+		invoice: {
+			customer: "CUST-1",
+			customer_name: "Walk-In",
+			currency: "USD",
+			grand_total: 25,
+			posa_client_request_id: id,
+			items: [{ item_code: "ITEM-1", item_name: "Item 1", qty: 1 }],
+		},
+		data: { idempotency_key: id },
+	});
+}
+
+async function syncTimes(times: number, sync = syncOfflineInvoices) {
+	for (let count = 0; count < times; count += 1) await sync();
+}
+
+let server: ReturnType<typeof createServer>;
+
+describe("a waiting sale the server does not accept", () => {
+	beforeEach(async () => {
+		await initPromise;
+		await db.table("write_queue").clear();
+		await db.table("invoice_outbox").clear();
+		localStorage.clear();
+		memory.offline_invoices = [];
+		memory.offline_cash_movements = [];
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		server = createServer();
+		vi.stubGlobal("frappe", { call: server.call });
+		vi.stubGlobal("__", (text: string) => text);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+	});
+
+	it("stays in the waiting list with the reason and the saved draft", async () => {
+		await makeSale();
+		server.failure = failedCall(417, REASON);
+
+		await syncOfflineInvoices();
+
+		expect(getPendingOfflineInvoiceCount()).toBe(1);
+		expect(getOfflineInvoices()[0]).toMatchObject({
+			server_draft: "INV-1",
+			last_error: REASON,
+		});
+	});
+
+	it("is named in a message that stays until the cashier closes it", async () => {
+		await makeSale();
+		server.failure = failedCall(417, REASON);
+		const toastStore = { show: vi.fn() };
+		const metrics = useQueueMetrics({
+			getCacheUsageEstimate: async () => ({}),
+			getPendingOfflineInvoiceCount,
+			syncOfflineInvoices,
+			toastStore,
+		});
+
+		await metrics.syncQueues();
+
+		const [message] = toastStore.show.mock.lastCall!;
+		expect(message.title).toBe(
+			"Sale to Walk-In (USD 25) was not completed",
+		);
+		expect(message.detail).toContain(REASON);
+		expect(message.detail).toContain("INV-1");
+		expect(message.detail).toContain("Sync Offline Sales");
+		expect(message.timeout).toBe(-1);
+	});
+
+	it("is not said to be sent again when all attempts are used up", async () => {
+		await makeSale();
+		server.failure = failedCall(417, REASON);
+		server.draftFailure = failedCall(417, "No draft");
+		const toastStore = { show: vi.fn() };
+		const metrics = useQueueMetrics({
+			getCacheUsageEstimate: async () => ({}),
+			syncOfflineInvoices,
+			toastStore,
+		});
+
+		for (let count = 0; count < 5; count += 1) await metrics.syncQueues();
+
+		const [message] = toastStore.show.mock.lastCall!;
+		expect(message.detail).toContain("no longer sent");
+		expect(message.detail).not.toContain("Sync Offline Sales");
+	});
+
+	it("becomes one submitted sale when it is sent again", async () => {
+		await makeSale();
+		server.failure = failedCall(417, REASON);
+		await syncTimes(3);
+
+		server.failure = null;
+		await syncOfflineInvoices();
+
+		expect([...server.documents.values()]).toEqual([
+			{ name: "INV-1", docstatus: 1 },
+		]);
+		expect(server.calls(SAVE_DRAFT)).toBe(1);
+		expect(getPendingOfflineInvoiceCount()).toBe(0);
+	});
+
+	it("can still be sent after more than five refusals", async () => {
+		await makeSale();
+		server.failure = failedCall(417, REASON);
+		await syncTimes(6);
+
+		server.failure = null;
+		await syncOfflineInvoices();
+
+		expect(server.documents.get("sale-1")?.docstatus).toBe(1);
+		expect(getPendingOfflineInvoiceCount()).toBe(0);
+	});
+
+	it("is reported as well when the server does not take a draft either", async () => {
+		await makeSale();
+		server.failure = failedCall(417, REASON);
+		server.draftFailure = failedCall(417, "No draft");
+
+		const result = await syncOfflineInvoices();
+
+		expect(result).toMatchObject({
+			pending: 1,
+			synced: 0,
+			drafted: 0,
+			refused: [{ requestId: "sale-1", draft: "", reason: REASON }],
+		});
+	});
+
+	it.each([
+		["the till is locked", failedCall(403, LOCKED)],
+		["the connection is lost", failedCall(0)],
+		["the web server cannot reach the application", failedCall(502)],
+	])("uses no attempt and saves no draft while %s", async (_, failure) => {
+		await makeSale();
+		server.failure = failure;
+
+		await syncTimes(6);
+
+		const [row] = await db.table("write_queue").toArray();
+		expect(row).toMatchObject({ status: "pending", retry_count: 0 });
+		expect(server.calls(SAVE_DRAFT)).toBe(0);
+
+		server.failure = null;
+		await syncOfflineInvoices();
+		expect(server.documents.get("sale-1")?.docstatus).toBe(1);
+	});
+
+	it("uses no attempt for a cash movement while the till is locked", async () => {
+		await saveOfflineCashMovement({
+			args: { payload: { amount: 5, client_request_id: "cash-1" } },
+		});
+		server.failure = failedCall(403, LOCKED);
+
+		await syncTimes(6, syncOfflineCashMovements as any);
+
+		const [row] = await db.table("write_queue").toArray();
+		expect(row).toMatchObject({ status: "pending", retry_count: 0 });
+	});
+
+	it("uses no outbox attempt while the till is locked", async () => {
+		await enqueueInvoiceOutboxEntry({
+			invoice: { posa_client_request_id: "sale-1", items: [] },
+		});
+
+		await syncInvoiceOutboxResource(async () => {
+			throw failedCall(403, LOCKED);
+		});
+
+		const [row] = await db.table("invoice_outbox").toArray();
+		expect(row).toMatchObject({ status: "pending", retry_count: 0 });
+	});
+
+	it("is shown as saved but not completed in the open list", async () => {
+		await makeSale();
+		const DataTable = defineComponent({
+			props: { items: { type: Array, default: () => [] } },
+			setup:
+				(props, { slots }) =>
+				() =>
+					props.items.map((item, index) =>
+						h(
+							"div",
+							{ class: "row" },
+							slots["item.status"]?.({ item, index }),
+						),
+					),
+		});
+
+		const wrapper = shallowMount(OfflineInvoicesDialog, {
+			props: { modelValue: false, pendingCount: 1 },
+			global: {
+				components: { VDataTable: DataTable },
+				stubs: { VDataTable: DataTable },
+			},
+		});
+		const rows = () => wrapper.findAll(".row").map((row) => row.text());
+		await wrapper.setProps({ modelValue: true });
+		await nextTick();
+		expect(rows()).toEqual(["Waiting"]);
+
+		server.failure = failedCall(417, REASON);
+		// The number of waiting sales stays the same after a refusal.
+		await wrapper.setProps({ syncTotals: await syncOfflineInvoices() });
+		await nextTick();
+
+		expect(rows()).toHaveLength(1);
+		expect(rows()[0]).toContain("Saved, not completed");
+		expect(rows()[0]).toContain(REASON);
+	});
+});

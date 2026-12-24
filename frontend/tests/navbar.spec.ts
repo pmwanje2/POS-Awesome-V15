@@ -23,6 +23,7 @@ vi.mock("../src/utils/clearAllCaches", () => ({
 }));
 
 import Navbar from "../src/posapp/components/Navbar.vue";
+import OfflineInvoices from "../src/posapp/components/OfflineInvoices.vue";
 import StatusIndicator from "../src/posapp/components/navbar/StatusIndicator.vue";
 import { useEmployeeStore } from "../src/posapp/stores/employeeStore";
 import { clearCacheKeepingWaitingWork } from "../src/offline/index";
@@ -305,6 +306,23 @@ describe("Navbar supervisor access", () => {
 		expect(indicator.props()).toMatchObject({
 			manualOffline: true,
 			pendingInvoices: 4,
+		});
+	});
+
+	it("hands the result of a sync to the list of waiting sales", () => {
+		const syncTotals = { pending: 1, synced: 0, drafted: 1 };
+		const wrapper = shallowMount(Navbar, {
+			props: { posProfile: { name: "Main POS" }, syncTotals },
+			global: {
+				mocks: {
+					__: (value: string) => value,
+					$theme: { isDark: { value: false } },
+				},
+			},
+		});
+
+		expect(wrapper.getComponent(OfflineInvoices).props()).toMatchObject({
+			syncTotals,
 		});
 	});
 

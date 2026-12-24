@@ -43,11 +43,12 @@ import {
 } from "../src/offline/index";
 import Navbar from "../src/posapp/components/Navbar.vue";
 import DefaultLayout from "../src/posapp/layouts/DefaultLayout.vue";
+import { useEmployeeStore } from "../src/posapp/stores/employeeStore";
 import { useToastStore } from "../src/posapp/stores/toastStore";
 
 const SUBMIT = "posawesome.posawesome.api.invoices.submit_invoice";
 
-const server = { answers: true };
+const server = { answers: true, locked: false };
 let call: ReturnType<typeof vi.fn>;
 let wrapper: ReturnType<typeof shallowMount>;
 
@@ -93,7 +94,17 @@ describe("going online again after choosing Go Offline", () => {
 		setManualOffline(false);
 		delete (window as any).serverOnline;
 		server.answers = true;
-		call = vi.fn(async () => ({ message: {} }));
+		server.locked = false;
+		call = vi.fn(async (request) => {
+			if (request?.method === SUBMIT && server.locked) {
+				throw {
+					status: 403,
+					message:
+						"This POS terminal is locked. Verify a cashier PIN to continue.",
+				};
+			}
+			return { message: {} };
+		});
 		vi.stubGlobal("frappe", {
 			call,
 			session: { user: "cashier" },
@@ -210,5 +221,24 @@ describe("going online again after choosing Go Offline", () => {
 		await waitSomeTime();
 
 		expect(messages().join("\n")).not.toContain("No sales were sent");
+	});
+
+	it("sends the waiting sale when the cashier has entered the PIN", async () => {
+		await openTill();
+		await makeSale();
+		server.locked = true;
+		navbar().vm.$emit("sync-invoices");
+		await vi.waitFor(() => expect(submittedSales()).toHaveLength(1));
+		await waitSomeTime();
+
+		server.locked = false;
+		useEmployeeStore().applyTerminalState({
+			locked: false,
+			active_cashier: "cashier",
+		});
+
+		await vi.waitFor(() => expect(submittedSales()).toHaveLength(2));
+		await waitSomeTime();
+		expect(navbar().props("pendingInvoices")).toBe(0);
 	});
 });
