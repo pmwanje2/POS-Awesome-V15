@@ -58,7 +58,14 @@
 			>
 				{{ connectivityLabel }}
 			</div>
-			<div v-if="props.serverConnecting" class="status-subtitle-inline">
+			<div
+				v-if="waitingSalesText"
+				data-test="status-waiting-sales"
+				:class="props.pendingInvoices ? 'status-waiting-sales' : 'status-subtitle-inline'"
+			>
+				{{ waitingSalesText }}
+			</div>
+			<div v-else-if="props.serverConnecting" class="status-subtitle-inline">
 				{{ __("Rechecking connection") }}
 			</div>
 		</div>
@@ -77,6 +84,8 @@ interface Props {
 	serverOnline?: boolean;
 	serverConnecting?: boolean;
 	isIpHost?: boolean;
+	manualOffline?: boolean;
+	pendingInvoices?: number;
 	bootstrapWarningActive?: boolean;
 	bootstrapWarningTooltip?: string;
 }
@@ -86,6 +95,8 @@ const props = withDefaults(defineProps<Props>(), {
 	serverOnline: false,
 	serverConnecting: false,
 	isIpHost: false,
+	manualOffline: false,
+	pendingInvoices: 0,
 	bootstrapWarningActive: false,
 	bootstrapWarningTooltip: "",
 });
@@ -181,6 +192,16 @@ const statusIcon = computed(() => {
 	return "mdi-wifi-off";
 });
 
+/** Sales that wait are stored in this browser only, so the cashier must always see them. */
+const waitingSalesText = computed(() => {
+	if (!props.pendingInvoices) {
+		return props.manualOffline ? __("No sales waiting") : "";
+	}
+	return props.pendingInvoices === 1
+		? __("1 sale waiting, stored only on this till")
+		: __("{0} sales waiting, stored only on this till", [props.pendingInvoices]);
+});
+
 const statusText = computed(() => {
 	/**
 	 * Provides a descriptive text for the tooltip that appears when hovering over the status icon.
@@ -189,6 +210,14 @@ const statusText = computed(() => {
 	 */
 	const hostname = window.location.hostname;
 	const hostType = props.isIpHost ? "Local/IP Host" : "Domain Host";
+
+	if (props.manualOffline) {
+		return [
+			__("You chose to work offline."),
+			`${waitingSalesText.value}.`,
+			__("Choose Go Online to send them."),
+		].join(" ");
+	}
 
 	if (props.serverConnecting) {
 		return __(`Connecting to server... (${hostType}: ${hostname})`);
@@ -221,7 +250,14 @@ const bootstrapWarningTooltipLines = computed(() => {
 });
 
 const combinedStatusText = computed(() =>
-	[statusText.value, ...bootstrapWarningTooltipLines.value].join(" "),
+	[
+		statusText.value,
+		// The text for a chosen offline mode already contains the waiting sales.
+		props.manualOffline ? "" : waitingSalesText.value,
+		...bootstrapWarningTooltipLines.value,
+	]
+		.filter(Boolean)
+		.join(" "),
 );
 
 const connectivityLabel = computed(() => {
@@ -229,6 +265,10 @@ const connectivityLabel = computed(() => {
 	 * Short, user-friendly connectivity label for the navbar.
 	 * @returns {string}
 	 */
+	if (props.manualOffline) {
+		return __("Offline by choice");
+	}
+
 	if (props.serverConnecting) {
 		return __("Checking...");
 	}
@@ -242,7 +282,7 @@ const connectivityLabel = computed(() => {
 	}
 
 	// Network is available but server is not responding
-	return __("Limited");
+	return __("Server not reachable");
 });
 </script>
 
@@ -351,6 +391,19 @@ const connectivityLabel = computed(() => {
 	line-height: 1.15;
 	color: rgba(255, 152, 0, 0.92);
 	letter-spacing: 0.01em;
+}
+
+.status-waiting-sales {
+	max-width: 170px;
+	margin-top: 2px;
+	padding: 1px 6px;
+	border-radius: 4px;
+	background: #ffb300;
+	color: #1f1300;
+	font-size: 11px;
+	font-weight: 700;
+	line-height: 1.15;
+	white-space: normal;
 }
 
 .status-section-enhanced .status-info-always-visible {

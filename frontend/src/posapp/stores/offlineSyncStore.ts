@@ -13,7 +13,7 @@
  *   sync; contains a `title` and an array of human-readable `messages`.
  *
  * **Computed display properties**
- * - `connectivityLabel` — `"Online"` | `"Offline"` | `"Limited"` | `"Checking"`.
+ * - `connectivityLabel` — `"Online"` | `"Offline"` | `"Server not reachable"` | `"Checking"`.
  * - `connectivityTone` — matching severity token (`"success"` | `"danger"` | `"warning"`).
  * - `attentionResources` — resource states filtered to `"stale"`, `"error"`, or
  *   `"limited"` statuses, each decorated with its human-readable `label` from
@@ -126,7 +126,7 @@ export const useOfflineSyncStore = defineStore("offlineSync", () => {
 		if (summary.value.serverOnline) {
 			return "Online";
 		}
-		return "Limited";
+		return "Server not reachable";
 	});
 
 	const connectivityTone = computed(() => {
@@ -167,6 +167,17 @@ export const useOfflineSyncStore = defineStore("offlineSync", () => {
 	});
 
 	const summaryMessage = computed(() => {
+		if (summary.value.manualOffline) {
+			const waiting = summary.value.pendingInvoices;
+			return `You chose to work offline. ${waiting} sale${waiting === 1 ? " is" : "s are"} waiting on this till. Choose "Go Online" to send them.`;
+		}
+		if (
+			summary.value.pendingInvoices > 0 &&
+			!(summary.value.networkOnline && summary.value.serverOnline)
+		) {
+			const waiting = summary.value.pendingInvoices;
+			return `${waiting} sale${waiting === 1 ? " is" : "s are"} stored only on this till. The till sends ${waiting === 1 ? "it" : "them"} by itself when the server answers again.`;
+		}
 		if (bootstrapWarning.value.active && bootstrapWarning.value.title) {
 			return bootstrapWarning.value.title;
 		}
@@ -182,9 +193,6 @@ export const useOfflineSyncStore = defineStore("offlineSync", () => {
 		}
 		if (attentionResources.value.length) {
 			return `${attentionResources.value.length} offline resource${attentionResources.value.length > 1 ? "s" : ""} need attention.`;
-		}
-		if (summary.value.manualOffline) {
-			return "Manual offline mode is active.";
 		}
 		return "Offline data is ready for this terminal.";
 	});

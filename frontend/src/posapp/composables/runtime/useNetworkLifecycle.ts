@@ -13,6 +13,7 @@ type RealtimeLike = {
 		connected?: boolean;
 		disconnected?: boolean;
 		active?: boolean;
+		connect?: () => unknown;
 	} | null;
 };
 
@@ -36,12 +37,17 @@ type UseNetworkLifecycleOptions = {
 };
 
 const DEFAULT_CONNECTING_WATCHDOG_MS = 9_000;
+const RECHECK_MIN_MS = 15_000;
+const RECHECK_MAX_MS = 60_000;
 
 export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 	let started = false;
 	let stopWatchers: Array<() => void> = [];
 	let connectingWatchdog: ReturnType<typeof setTimeout> | null = null;
 	let connectivityCheckInFlight: Promise<void> | null = null;
+	let recheckTimer: ReturnType<typeof setTimeout> | null = null;
+	let recheckDelay = RECHECK_MIN_MS;
+	let realtimeDown = false;
 	const realtimeHandlers: Array<[string, (...args: any[]) => void]> = [];
 
 	function clearConnectingWatchdog() {
@@ -51,10 +57,8 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 		}
 	}
 
-	function setConnecting(value: boolean) {
+	function startConnectingWatchdog() {
 		clearConnectingWatchdog();
-		options.serverConnecting.value = value;
-		if (!value) return;
 		connectingWatchdog = setTimeout(() => {
 			connectingWatchdog = null;
 			// A hung probe must not monopolize all later lifecycle checks.
@@ -63,6 +67,12 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 			connectivityCheckInFlight = null;
 			options.serverConnecting.value = false;
 		}, options.connectingWatchdogMs || DEFAULT_CONNECTING_WATCHDOG_MS);
+	}
+
+	function setConnecting(value: boolean) {
+		clearConnectingWatchdog();
+		options.serverConnecting.value = value;
+		if (value) startConnectingWatchdog();
 	}
 
 	const networkProxy = {
@@ -118,9 +128,11 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 
 	function runConnectivityCheck(
 		checkOptions: { forceImmediate?: boolean } = {},
+		showConnecting = true,
 	) {
 		if (connectivityCheckInFlight) return connectivityCheckInFlight;
-		setConnecting(true);
+		if (showConnecting) setConnecting(true);
+		else startConnectingWatchdog();
 		const operation = networkProxy
 			.checkNetworkConnectivity(checkOptions)
 			.finally(() => {
@@ -131,6 +143,50 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 			});
 		connectivityCheckInFlight = operation;
 		return operation;
+	}
+
+	function clearRecheck() {
+		if (recheckTimer) {
+			clearTimeout(recheckTimer);
+			recheckTimer = null;
+		}
+	}
+
+	/**
+	 * The only periodic check. While the till is offline it asks the server again,
+	 * slowing down to RECHECK_MAX_MS. Without a realtime connection nothing would
+	 * report a lost server, so an online till keeps asking as well. Frappe's socket
+	 * client gives up after three attempts, so the connection is restarted here.
+	 */
+	function scheduleRecheck() {
+		clearRecheck();
+		recheckTimer = setTimeout(() => {
+			const online =
+				options.networkOnline.value && options.serverOnline.value;
+			const chosenOffline = options.isManualOffline();
+			recheckDelay =
+				online || chosenOffline
+					? RECHECK_MIN_MS
+					: Math.min(recheckDelay * 2, RECHECK_MAX_MS);
+			if (!chosenOffline && realtimeDown) {
+				options.realtime?.socket?.connect?.();
+			}
+			if (!chosenOffline && (!online || realtimeDown)) {
+				// An online till goes offline only after repeated failures.
+				void runConnectivityCheck(
+					{ forceImmediate: !online },
+					!online,
+				).catch((error) => {
+					console.warn("Periodic network health check failed", error);
+				});
+			}
+			scheduleRecheck();
+		}, recheckDelay);
+	}
+
+	function restartRecheck() {
+		recheckDelay = RECHECK_MIN_MS;
+		scheduleRecheck();
 	}
 
 	function reconcileCurrentState() {
@@ -160,6 +216,7 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 		} else if (socketState === 0 && navigator.onLine) {
 			setConnecting(true);
 		} else if (socketState === 2 || socketState === 3) {
+			realtimeDown = true;
 			options.serverOnline.value = false;
 			(window as any).serverOnline = false;
 		}
@@ -242,10 +299,22 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 					options.eventBus?.emit?.("network-online");
 					void options.onSyncInvoices?.();
 					options.onEvaluateBootstrap?.({ allowPrompt: false });
+					if (!options.serverOnline.value) {
+						// "Go Online" was chosen: do not wait for the next recheck.
+						void runConnectivityCheck({
+							forceImmediate: true,
+						}).catch((error) => {
+							console.warn(
+								"Online network health check failed",
+								error,
+							);
+						});
+					}
 				}
 			}),
 			watch(options.serverOnline, (newVal, oldVal) => {
 				if (newVal && !oldVal) {
+					restartRecheck();
 					options.eventBus?.emit?.("server-online");
 					void options.onSyncInvoices?.();
 					options.onEvaluateBootstrap?.({ allowPrompt: false });
@@ -254,25 +323,35 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 		];
 
 		registerRealtime("connect", () => {
+			realtimeDown = false;
+			if (options.isManualOffline()) return;
 			options.serverOnline.value = true;
 			(window as any).serverOnline = true;
 			setConnecting(false);
 		});
 		registerRealtime("disconnect", () => {
-			options.serverOnline.value = false;
-			(window as any).serverOnline = false;
-			setConnecting(false);
+			realtimeDown = true;
+			if (options.isManualOffline()) return;
+			// The realtime channel can fail while the server still takes sales.
+			void runConnectivityCheck({ forceImmediate: true }).catch(
+				(error) => {
+					console.warn("Realtime network health check failed", error);
+				},
+			);
 		});
 		registerRealtime("connecting", () => {
 			setConnecting(true);
 		});
 		registerRealtime("reconnect", () => {
+			realtimeDown = false;
+			if (options.isManualOffline()) return;
 			options.serverOnline.value = true;
 			(window as any).serverOnline = true;
 			setConnecting(false);
 			void options.onConnectivityRecovered?.();
 		});
 		reconcileCurrentState();
+		restartRecheck();
 	}
 
 	function stop() {
@@ -281,6 +360,7 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 		}
 		started = false;
 		clearConnectingWatchdog();
+		clearRecheck();
 		window.removeEventListener("online", handleOnline);
 		window.removeEventListener("offline", handleOffline);
 		document.removeEventListener(

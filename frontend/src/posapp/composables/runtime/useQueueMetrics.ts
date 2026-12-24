@@ -22,6 +22,7 @@ type UseQueueMetricsOptions = {
 	syncOfflineInvoices?: () => Promise<any>;
 	syncOfflineCashMovements?: () => Promise<any>;
 	isOffline?: () => boolean;
+	isManualOffline?: () => boolean;
 	syncStore?: SyncStoreLike;
 	toastStore?: ToastStoreLike;
 	translate?: (message: string, args?: any[]) => string;
@@ -51,7 +52,24 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 		}
 	}
 
-	async function syncQueues() {
+	function showSyncSkipped() {
+		options.toastStore?.show?.({
+			...(options.isManualOffline?.()
+				? {
+						title: "No sales were sent: you chose to work offline",
+						detail: 'Choose "Go Online". The till then sends the waiting sales by itself.',
+					}
+				: {
+						title: "No sales were sent: the till is offline",
+						detail: "Check the internet connection. The till sends the waiting sales by itself as soon as the server answers.",
+					}),
+			color: "warning",
+			timeout: 10000,
+		});
+	}
+
+	/** `requested`: the cashier asked for it, so a skipped sync needs an explanation. */
+	async function syncQueues({ requested = false } = {}) {
 		const pending = options.getPendingOfflineInvoiceCount?.() || 0;
 		const pendingCashMovements =
 			options.getPendingOfflineCashMovementCount?.() || 0;
@@ -68,6 +86,7 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 			});
 		}
 		if (options.isOffline?.()) {
+			if (requested) showSyncSkipped();
 			return;
 		}
 

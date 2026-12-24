@@ -26,6 +26,8 @@
 						:server-online="serverOnline"
 						:server-connecting="serverConnecting"
 						:is-ip-host="isIpHost"
+						:manual-offline="manualOffline"
+						:pending-invoices="pendingInvoices"
 						:bootstrap-warning-active="bootstrapWarningActive"
 						:bootstrap-warning-tooltip="bootstrapWarningTooltip"
 						@toggle-panel="toggleOfflineStatusPanel"

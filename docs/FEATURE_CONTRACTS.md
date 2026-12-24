@@ -125,6 +125,13 @@ Rules:
 - Multi-currency sync must cover price-list, invoice, company, and payment
   account currencies, including dated Currency Exchange records.
 - Disabled, deleted, or out-of-scope pricing records must be removed locally.
+- A lost realtime connection must not put the till offline while the server
+  answers an HTTP request.
+- An offline till must check the server and restart the realtime connection by
+  itself, with one timer and at least once a minute, unless the cashier chose
+  "Go Offline".
+- While sales are stored only on the till, the navbar must always show how many
+  are waiting. A sync the cashier asked for must never be skipped silently.
 
 ---
 

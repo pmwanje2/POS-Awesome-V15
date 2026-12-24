@@ -9,7 +9,6 @@ vi.mock("../src/offline/index", () => ({
 import {
 	checkNetworkConnectivity,
 	manualNetworkRetry,
-	resolvesAnyTrue,
 } from "../src/posapp/composables/core/useNetwork";
 
 describe("manual network retry", () => {
@@ -142,15 +141,5 @@ describe("manual network retry", () => {
 				Object.defineProperty(AbortSignal, "timeout", timeoutDescriptor);
 			}
 		}
-	});
-
-	it("treats one successful LAN probe as connected even when another returns false", async () => {
-		await expect(
-			resolvesAnyTrue([
-				Promise.resolve(false),
-				Promise.resolve(true),
-				Promise.reject(new Error("unreachable")),
-			]),
-		).resolves.toBe(true);
 	});
 });

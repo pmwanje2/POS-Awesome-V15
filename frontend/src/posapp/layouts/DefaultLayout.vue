@@ -28,7 +28,7 @@
 				@close-shift="handleCloseShift"
 				@print-last-invoice="handlePrintLastInvoice"
 				@share-last-invoice="handleShareLastInvoice"
-				@sync-invoices="handleSyncInvoices"
+				@sync-invoices="handleSyncInvoices({ requested: true })"
 				@toggle-offline="handleToggleOffline"
 				@retry-status="handleRetryStatus"
 				@refresh-offline-data="handleRefreshOfflineData"
@@ -276,6 +276,7 @@ const queueMetrics = useQueueMetrics({
 	syncOfflineInvoices,
 	syncOfflineCashMovements,
 	isOffline,
+	isManualOffline: getIsManualOffline,
 	syncStore,
 	toastStore,
 	translate: __,
@@ -1134,8 +1135,8 @@ const handleShareLastInvoice = () => {
 	eventBus?.emit("share_last_invoice");
 };
 
-const handleSyncInvoices = async () => {
-	await syncQueues();
+const handleSyncInvoices = async (options) => {
+	await syncQueues(options);
 };
 
 const handleToggleOffline = () => {
