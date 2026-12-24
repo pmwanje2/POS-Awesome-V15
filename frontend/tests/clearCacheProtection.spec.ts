@@ -169,7 +169,7 @@ describe("clearing the browser cache keeps work the server does not have", () =>
 		expect(withoutPayment).not.toContain("Payments page");
 	});
 
-	it("sends the cashier to support for entries that are no longer sent automatically", async () => {
+	it("says how to send sales again that are no longer sent automatically", async () => {
 		await db
 			.table("write_queue")
 			.bulkPut([
@@ -180,7 +180,21 @@ describe("clearing the browser cache keeps work the server does not have", () =>
 		const message = await refusal(forceClearAllCache);
 
 		expect(message).toContain("2 sales");
-		expect(message).toMatch(/1 of them .*support/);
+		expect(message).toMatch(/1 of them .*"Offline Invoices".*"Try again"/);
+		expect(message).not.toContain("support");
+	});
+
+	it("sends the cashier to support for other entries that are no longer sent", async () => {
+		await db.table("write_queue").put({
+			...saleRow("dead_letter", "req-1"),
+			entity_type: "payment",
+		});
+
+		const message = await refusal(forceClearAllCache);
+
+		expect(message).toContain("1 payment ");
+		expect(message).toContain("support");
+		expect(message).not.toContain("Try again");
 	});
 
 	it("counts a sale once when it is stored in more than one place", async () => {

@@ -8,11 +8,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	db,
+	deleteOfflineInvoice,
 	enqueueInvoiceOutboxEntry,
 	getOfflineInvoices,
 	getPendingOfflineInvoiceCount,
+	getStuckOfflineInvoiceCount,
 	initPromise,
 	memory,
+	retryOfflineInvoice,
 	saveOfflineCashMovement,
 	saveOfflineInvoice,
 	syncOfflineCashMovements,
@@ -174,7 +177,106 @@ describe("a waiting sale the server does not accept", () => {
 
 		const [message] = toastStore.show.mock.lastCall!;
 		expect(message.detail).toContain("no longer sent");
+		expect(message.detail).toContain('"Offline Invoices"');
+		expect(message.detail).toContain('"Try again"');
 		expect(message.detail).not.toContain("Sync Offline Sales");
+	});
+
+	describe("after five refusals without a draft", () => {
+		beforeEach(async () => {
+			await makeSale();
+			server.failure = failedCall(417, REASON);
+			server.draftFailure = failedCall(417, "No draft");
+			await syncTimes(5);
+			expect(getOfflineInvoices()[0].status).toBe("dead_letter");
+		});
+
+		it("is sent once when the cashier tries again", async () => {
+			const [{ queue_id }] = getOfflineInvoices();
+			server.failure = null;
+			await syncOfflineInvoices();
+			expect(server.documents.size).toBe(0);
+
+			await retryOfflineInvoice(queue_id);
+			await syncTimes(2);
+
+			expect([...server.documents.values()]).toEqual([
+				{ name: "INV-1", docstatus: 1 },
+			]);
+			expect(server.calls(SUBMIT)).toBe(6);
+			expect(getPendingOfflineInvoiceCount()).toBe(0);
+		});
+
+		it("keeps the reason and gets five new attempts", async () => {
+			const [{ queue_id }] = getOfflineInvoices();
+
+			await retryOfflineInvoice(queue_id);
+
+			expect(getOfflineInvoices()[0]).toMatchObject({
+				status: "pending",
+				retry_count: 0,
+				last_error: REASON,
+			});
+			await syncTimes(4);
+			expect(getOfflineInvoices()[0].status).toBe("failed");
+			await syncOfflineInvoices();
+			expect(getOfflineInvoices()[0].status).toBe("dead_letter");
+		});
+
+		it("is not skipped silently when the cashier asks for a sync", async () => {
+			const toastStore = { show: vi.fn() };
+			const metrics = useQueueMetrics({
+				getCacheUsageEstimate: async () => ({}),
+				getPendingOfflineInvoiceCount,
+				getStuckOfflineInvoiceCount,
+				syncOfflineInvoices,
+				toastStore,
+			});
+
+			await metrics.syncQueues({ requested: true });
+
+			const [message] = toastStore.show.mock.lastCall!;
+			expect(message.title).toBe(
+				"1 sale is no longer sent automatically",
+			);
+			expect(message.detail).toContain('"Offline Invoices"');
+			expect(message.detail).toContain('"Try again"');
+			toastStore.show.mockClear();
+			await metrics.syncQueues();
+			expect(JSON.stringify(toastStore.show.mock.calls)).not.toContain(
+				"no longer sent",
+			);
+		});
+	});
+
+	it.each(["syncing", "synced"])(
+		"is not sent again while its status is %s",
+		async (status) => {
+			await makeSale();
+			const [row] = await db.table("write_queue").toArray();
+			await db.table("write_queue").put({ ...row, status });
+
+			await retryOfflineInvoice(row.queue_id);
+
+			const [after] = await db.table("write_queue").toArray();
+			expect(after.status).toBe(status);
+		},
+	);
+
+	it("deletes the chosen sale, not the one at the same place in the list", async () => {
+		await makeSale("sale-1");
+		await makeSale("sale-2");
+		const chosen = getOfflineInvoices().find(
+			(entry: any) => entry.invoice.posa_client_request_id === "sale-2",
+		);
+
+		await deleteOfflineInvoice(chosen.queue_id);
+
+		expect(
+			getOfflineInvoices().map(
+				(entry: any) => entry.invoice.posa_client_request_id,
+			),
+		).toEqual(["sale-1"]);
 	});
 
 	it("becomes one submitted sale when it is sent again", async () => {
