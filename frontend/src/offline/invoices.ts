@@ -9,7 +9,11 @@ import {
 	syncInvoiceOutboxResource,
 	shouldWriteInvoiceOutbox,
 } from "./invoiceOutbox";
-import { getServerReason, isDeliveryProblem } from "./serverErrors";
+import {
+	getServerReason,
+	isDeliveryProblem,
+	isTerminalLocked,
+} from "./serverErrors";
 import { updateLocalStock } from "./stock";
 import {
 	claimRetryableQueueEntries,
@@ -387,6 +391,8 @@ export type InvoiceSyncResult = {
 	synced: number;
 	drafted: number;
 	refused?: RefusedSale[];
+	/** The server wants a cashier PIN before it takes any sale. */
+	locked?: boolean;
 };
 
 export async function syncOfflineInvoices({
@@ -452,6 +458,7 @@ export async function syncOfflineInvoices({
 
 		let synced = 0;
 		let drafted = 0;
+		let locked = false;
 		const refused: RefusedSale[] = [];
 
 		for (const entry of claimedEntries) {
@@ -479,6 +486,21 @@ export async function syncOfflineInvoices({
 				);
 			} catch (error) {
 				console.error("Failed to submit invoice", error);
+				if (isTerminalLocked(error)) {
+					locked = true;
+					const unsent = claimedEntries.slice(
+						claimedEntries.indexOf(entry),
+					);
+					for (const waiting of unsent) {
+						await markWriteQueueEntryFailed(
+							INVOICE_ENTITY,
+							Number(waiting.queue_id),
+							error,
+							waiting.last_attempt_at,
+						);
+					}
+					break;
+				}
 				const isRefused = !isDeliveryProblem(error);
 				// Only a submitted sale is done. The draft is a safe copy on the
 				// server, and the next attempt submits that same document.
@@ -513,7 +535,7 @@ export async function syncOfflineInvoices({
 			setLastSyncTotals({ pending: 0, synced: 0, drafted: 0 });
 		}
 
-		return { ...totals, refused };
+		return { ...totals, refused, locked };
 	} finally {
 		invoiceSyncInProgress = false;
 	}

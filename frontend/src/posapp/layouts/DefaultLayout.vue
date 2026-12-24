@@ -292,6 +292,7 @@ const queueMetrics = useQueueMetrics({
 	isOffline,
 	isManualOffline: getIsManualOffline,
 	isLocked: () => employeeStore.isLocked,
+	lockTerminal: () => employeeStore.lockTerminal(),
 	syncStore,
 	toastStore,
 	translate: __,

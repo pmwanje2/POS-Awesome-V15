@@ -1,4 +1,4 @@
-import { getServerReason } from "../../offline/serverErrors";
+import { getServerReason, isTerminalLocked } from "../../offline/serverErrors";
 
 export interface CallOptions {
 	freeze?: boolean;
@@ -289,7 +289,9 @@ function normalizeTransportFailure<T>(
 		Number(error?.status || error?.httpStatus || error?.xhr?.status || 0) ||
 		null;
 	const retryable = isRetryableTransportStatus(status);
-	const businessCode = serverMessage && classifyBusinessCode(serverMessage);
+	const businessCode = isTerminalLocked({ responseJSON: responsePayload })
+		? "TERMINAL_LOCKED"
+		: serverMessage && classifyBusinessCode(serverMessage);
 	if (businessCode && (!retryable || businessCode === "TERMINAL_LOCKED")) {
 		return errorEnvelope<T>(requestId, getServerTime(responsePayload), {
 			code: businessCode,

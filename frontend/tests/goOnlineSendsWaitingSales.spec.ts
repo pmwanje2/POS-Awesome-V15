@@ -233,8 +233,11 @@ describe(
 			await makeSale();
 
 			await toggleOffline();
+			// Otherwise a slow sync goes on during the next test.
+			await until(() => expect(submittedSales()).toHaveLength(1));
 			await waitSomeTime();
 
+			expect(messages().join("\n")).not.toContain("not sent");
 			expect(messages().join("\n")).not.toContain("No sales were sent");
 		});
 
@@ -295,6 +298,7 @@ describe(
 			await makeSale();
 			server.locked = true;
 			setManualOffline(false);
+			(window as any).serverOnline = true;
 
 			await useSyncStore().syncPendingInvoices();
 

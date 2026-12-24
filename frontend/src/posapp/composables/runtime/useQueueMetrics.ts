@@ -1,5 +1,9 @@
 import { ref } from "vue";
-import { showRefusedSales, TRY_AGAIN_HINT } from "../../utils/refusedSales";
+import {
+	showRefusedSales,
+	TILL_LOCKED_MESSAGE,
+	TRY_AGAIN_HINT,
+} from "../../utils/refusedSales";
 
 type CacheUsage = {
 	percentage?: number;
@@ -27,6 +31,8 @@ type UseQueueMetricsOptions = {
 	isOffline?: () => boolean;
 	isManualOffline?: () => boolean;
 	isLocked?: () => boolean;
+	/** Shows the PIN dialog. */
+	lockTerminal?: () => void;
 	syncStore?: SyncStoreLike;
 	toastStore?: ToastStoreLike;
 	translate?: (message: string, args?: any[]) => string;
@@ -58,9 +64,7 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 	}
 
 	function showSyncSkipped() {
-		let title = "No sales were sent: the till is locked";
-		let detail =
-			"Enter the cashier PIN. The till then sends the waiting sales by itself.";
+		let { title, detail } = TILL_LOCKED_MESSAGE;
 		if (options.isManualOffline?.()) {
 			title = "No sales were sent: you chose to work offline";
 			detail =
@@ -127,6 +131,10 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 			});
 		}
 		showRefusedSales(options.toastStore, result?.refused);
+		if (result?.locked) {
+			options.lockTerminal?.();
+			showSyncSkipped();
+		}
 		if (requested && stuck) {
 			options.toastStore?.show?.({
 				title: `${stuck} sale${stuck > 1 ? "s are" : " is"} no longer sent automatically`,

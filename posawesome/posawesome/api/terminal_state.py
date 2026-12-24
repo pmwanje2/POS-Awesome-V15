@@ -17,8 +17,12 @@ TERMINAL_STATE_CACHE_PREFIX = "posawesome:terminal-state"
 TERMINAL_STATE_TTL_SECONDS = 24 * 60 * 60
 
 
-def _permission_denied(message: str):
-    frappe.throw(message, frappe.PermissionError)
+class TerminalLockedError(frappe.PermissionError):
+    """A cashier PIN is needed first. The till recognises this name in every language."""
+
+
+def _permission_denied(message: str, exception=None):
+    frappe.throw(message, exception or frappe.PermissionError)
 
 
 def _session_id() -> str:
@@ -150,9 +154,15 @@ def get_active_terminal_cashier(pos_profile=None, *, require_unlocked: bool = Tr
     profile_name = _profile_name(profile_doc)
     state = _read_state(profile_name)
     if require_unlocked and state.get("locked"):
-        _permission_denied(_("This POS terminal is locked. Verify a cashier PIN to continue."))
+        _permission_denied(
+            _("This POS terminal is locked. Verify a cashier PIN to continue."),
+            TerminalLockedError,
+        )
 
     cashier = cstr(state.get("active_cashier")).strip()
     if not cashier:
-        _permission_denied(_("Verify a cashier PIN before using this POS terminal."))
+        _permission_denied(
+            _("Verify a cashier PIN before using this POS terminal."),
+            TerminalLockedError,
+        )
     return _ensure_assigned_enabled_cashier(profile_name, cashier)

@@ -31,9 +31,11 @@ const SIGNED_OUT_ERRORS = new Set([
 const NO_APPLICATION = [502, 503, 504];
 const SERVER_TROUBLE_PAUSE_MS = 5 * 60 * 1000;
 
-function isTerminalLocked(error: any): boolean {
-	return /terminal is locked|verify a cashier pin/i.test(
-		getServerReason(error),
+/** Older servers send only the English text. */
+export function isTerminalLocked(error: any): boolean {
+	return (
+		error?.responseJSON?.exc_type === "TerminalLockedError" ||
+		/terminal is locked|verify a cashier pin/i.test(getServerReason(error))
 	);
 }
 

@@ -7,6 +7,11 @@ type ToastStoreLike = {
 export const TRY_AGAIN_HINT =
 	'When the cause is solved, open "Offline Invoices" and choose "Try again".';
 
+export const TILL_LOCKED_MESSAGE = {
+	title: "Waiting sales are not sent: the till is locked",
+	detail: "Enter the cashier PIN. The till then sends the waiting sales by itself.",
+};
+
 /** Names every refused sale in a message that stays until the cashier closes it. */
 export function showRefusedSales(
 	toastStore: ToastStoreLike | undefined,

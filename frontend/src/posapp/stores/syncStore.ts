@@ -27,7 +27,7 @@ import {
 } from "../../offline/index";
 import type { InvoiceSyncResult } from "../../offline/invoices";
 import { useSyncCoordinator } from "../../offline/sync/useSyncCoordinator";
-import { showRefusedSales } from "../utils/refusedSales";
+import { showRefusedSales, TILL_LOCKED_MESSAGE } from "../utils/refusedSales";
 import { useEmployeeStore } from "./employeeStore";
 import { useToastStore } from "./toastStore.js";
 
@@ -86,6 +86,14 @@ export const useSyncStore = defineStore("sync", {
 					});
 				}
 				showRefusedSales(toastStore, result?.refused);
+				if (result?.locked) {
+					useEmployeeStore().lockTerminal();
+					toastStore.show({
+						...TILL_LOCKED_MESSAGE,
+						color: "warning",
+						timeout: 10000,
+					});
+				}
 			} catch (error) {
 				console.error("Sync failed", error);
 			} finally {
