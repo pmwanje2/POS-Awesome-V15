@@ -21,6 +21,7 @@ export function showRefusedSales(
 				sale.draft
 					? `The sale is saved as ${sale.draft}, but it is not submitted. It stays in the list of waiting sales.`
 					: "The sale stays in the list of waiting sales.",
+				"Do not ring it up again, or it is posted twice.",
 				sale.exhausted
 					? `It is no longer sent automatically. ${TRY_AGAIN_HINT}`
 					: 'When the cause is solved, choose "Sync Offline Sales" to send it again.',

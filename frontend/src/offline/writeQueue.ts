@@ -659,8 +659,7 @@ export async function markWriteQueueEntryFailed(
 			}
 
 			const nextRetryCount = Number(current.retry_count || 0) + 1;
-			// The server can still complete a sale it keeps as a draft.
-			const exhausted = nextRetryCount >= MAX_RETRY_COUNT && !serverDraft;
+			const exhausted = nextRetryCount >= MAX_RETRY_COUNT;
 			return {
 				...attempted,
 				status: exhausted ? "dead_letter" : "failed",

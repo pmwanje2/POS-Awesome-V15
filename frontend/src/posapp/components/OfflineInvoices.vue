@@ -91,7 +91,7 @@
 								<p class="text-body-2 mb-3">
 									{{
 										__(
-											'The server refused these sales five times. Solve the cause, then choose "Try again".',
+											'The server refused these sales five times. Solve the cause, then choose "Try again". Do not ring them up again.',
 										)
 									}}
 								</p>
