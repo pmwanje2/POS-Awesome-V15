@@ -172,6 +172,7 @@ describe("a sale that the previous version left waiting", () => {
 			await till.syncOfflineInvoices({ automatic: true });
 			await till.syncOfflineInvoices();
 			await reload();
+			await till.ensureOfflineQueueReady();
 			await till.syncOfflineInvoices();
 
 			expect(submissions()).toEqual([]);
@@ -191,6 +192,7 @@ describe("a sale that the previous version left waiting", () => {
 				till.getOfflineInvoices()[0].queue_id,
 			);
 			await reload();
+			await till.ensureOfflineQueueReady();
 			await till.syncOfflineInvoices({ automatic: true });
 			await till.syncOfflineInvoices();
 
@@ -208,6 +210,7 @@ describe("a sale that the previous version left waiting", () => {
 				till.getOfflineInvoices()[0].queue_id,
 			);
 			await reload();
+			await till.ensureOfflineQueueReady();
 			await till.syncOfflineInvoices();
 
 			expect(submissions()).toEqual([]);

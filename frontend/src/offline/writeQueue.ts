@@ -34,6 +34,10 @@ export interface OfflineQueueEntry {
 	last_error: string | null;
 	/** The server refused this entry. Older versions did not set it. */
 	refused?: boolean;
+	/** The sale may have been entered by hand since. Only the cashier can decide. */
+	needs_decision?: boolean;
+	/** When the cashier said that the sale is in the system already. */
+	entered_by_hand_at?: string;
 	/** Name of the unsubmitted document the server keeps for a refused sale. */
 	server_draft?: string;
 }
@@ -292,6 +296,7 @@ function toPublicSnapshot(entry: OfflineQueueEntry) {
 		idempotency_key: entry.idempotency_key,
 		last_error: entry.last_error,
 		server_draft: entry.server_draft,
+		needs_decision: entry.needs_decision,
 	};
 }
 
@@ -359,7 +364,10 @@ export async function refreshAllQueueMemory() {
 async function enqueueWriteQueueEntryInternal(
 	entityType: OfflineEntityType,
 	payload: AnyRecord,
-	options: { idempotencyKey?: string } = {},
+	options: {
+		idempotencyKey?: string;
+		fields?: Partial<OfflineQueueEntry>;
+	} = {},
 ) {
 	const normalizedPayload = normalizePayload(entityType, payload);
 	const idempotencyKey =
@@ -396,6 +404,7 @@ async function enqueueWriteQueueEntryInternal(
 			status: "pending",
 			idempotency_key: idempotencyKey,
 			last_error: null,
+			...options.fields,
 		};
 
 		const queueId = await table.add(entry);
@@ -413,6 +422,18 @@ export async function enqueueWriteQueueEntry(
 ) {
 	await ensureOfflineQueueReady();
 	return enqueueWriteQueueEntryInternal(entityType, payload, options);
+}
+
+/** Adds an entry that is not sent until the cashier has decided about it. */
+export async function enqueueUndecidedEntry(
+	entityType: OfflineEntityType,
+	payload: AnyRecord,
+	fields: Pick<OfflineQueueEntry, "created_at" | "server_draft">,
+) {
+	await ensureOfflineQueueReady();
+	return enqueueWriteQueueEntryInternal(entityType, payload, {
+		fields: { ...fields, status: "dead_letter", needs_decision: true },
+	});
 }
 
 export async function deleteWriteQueueEntry(
@@ -436,10 +457,10 @@ export async function deleteWriteQueueEntryByIndex(
 	await deleteWriteQueueEntry(entityType, target.queue_id);
 }
 
-/** Gives an entry the server refused five new attempts and keeps the last reason. */
-export async function retryWriteQueueEntry(
+async function changeStoppedEntry(
 	entityType: OfflineEntityType,
 	queueId: number,
+	changes: Partial<OfflineQueueEntry>,
 ) {
 	await ensureOfflineQueueReady();
 	const table = db.table(WRITE_QUEUE_TABLE);
@@ -453,9 +474,32 @@ export async function retryWriteQueueEntry(
 		) {
 			return;
 		}
-		await table.put({ ...entry, status: "pending", retry_count: 0 });
+		await table.put({ ...entry, needs_decision: false, ...changes });
 	});
 	await refreshQueueMemory(entityType);
+}
+
+/** Gives an entry that is no longer sent five new attempts and keeps the last reason. */
+export async function retryWriteQueueEntry(
+	entityType: OfflineEntityType,
+	queueId: number,
+) {
+	await changeStoppedEntry(entityType, queueId, {
+		status: "pending",
+		retry_count: 0,
+	});
+}
+
+/** Takes an entry off the list. Its record stays as long as those of sent entries. */
+export async function markWriteQueueEntryEntered(
+	entityType: OfflineEntityType,
+	queueId: number,
+) {
+	await changeStoppedEntry(entityType, queueId, {
+		status: "synced",
+		last_attempt_at: nowIso(),
+		entered_by_hand_at: nowIso(),
+	});
 }
 
 export async function clearWriteQueueEntries(
@@ -724,11 +768,25 @@ export async function migrateLegacyOfflineQueues() {
 	}
 }
 
+/** The previous version kept the failed request as text. */
+function readRefusal(lastError: string | null): string {
+	try {
+		const error = JSON.parse(lastError || "");
+		return Number.isFinite(error?.status) && !isDeliveryProblem(error)
+			? getServerReason(error) || `HTTP ${error.status}`
+			: "";
+	} catch {
+		return "";
+	}
+}
+
 /**
  * The previous version also counted a locked till or a missing answer as a failed
- * try. Its sales start again from zero, once: this version marks what was refused.
+ * try. A sale it still sent starts again from zero. A sale it gave up, or one the
+ * server refused, may have been entered by hand since, so the cashier decides. This
+ * happens once: this version marks what was refused.
  */
-async function forgetTriesOfThePreviousVersion() {
+async function reviewSalesOfThePreviousVersion() {
 	const table = db.table(WRITE_QUEUE_TABLE);
 	await db.transaction("rw", table, async () => {
 		const sales = (await table
@@ -737,15 +795,26 @@ async function forgetTriesOfThePreviousVersion() {
 			.sortBy("created_at")) as OfflineQueueEntry[];
 
 		for (const sale of sales) {
-			if (sale.refused || !sale.retry_count || sale.status === "synced") {
+			if (
+				sale.refused ||
+				sale.needs_decision ||
+				!sale.retry_count ||
+				sale.status === "synced"
+			) {
 				continue;
 			}
+			const refusal = readRefusal(sale.last_error);
+			const changes: Partial<OfflineQueueEntry> =
+				sale.status === "dead_letter" || refusal
+					? { status: "dead_letter", needs_decision: true }
+					: { status: "pending" };
+			// A sale that is being sent stays with the tab that sends it.
+			if (sale.status === "syncing") changes.status = "syncing";
 			await table.put({
 				...sale,
-				// A sale that is being sent stays with the tab that sends it.
-				status: sale.status === "syncing" ? "syncing" : "pending",
+				...changes,
 				retry_count: 0,
-				last_error: null,
+				last_error: refusal || null,
 			});
 		}
 	});
@@ -755,7 +824,7 @@ export async function ensureOfflineQueueReady() {
 	if (!queueReadyPromise) {
 		queueReadyPromise = (async () => {
 			await ensureQueueDbReady();
-			await forgetTriesOfThePreviousVersion();
+			await reviewSalesOfThePreviousVersion();
 			await migrateLegacyOfflineQueues();
 			await refreshAllQueueMemory();
 		})().catch((error) => {

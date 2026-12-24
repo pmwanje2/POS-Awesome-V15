@@ -20,6 +20,7 @@ type UseQueueMetricsOptions = {
 	getCacheUsageEstimate: () => Promise<CacheUsage>;
 	getPendingOfflineInvoiceCount?: () => number;
 	getStuckOfflineInvoiceCount?: () => number;
+	getUndecidedOfflineInvoiceCount?: () => number;
 	getPendingOfflineCashMovementCount?: () => number;
 	syncOfflineInvoices?: (options: { automatic: boolean }) => Promise<any>;
 	syncOfflineCashMovements?: () => Promise<any>;
@@ -36,6 +37,7 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 	const cacheUsageLoading = ref(false);
 	const cacheUsageDetails = ref({ total: 0, indexedDB: 0, localStorage: 0 });
 	const syncTotals = ref({ pending: 0, synced: 0, drafted: 0 });
+	let announcedUndecided = 0;
 	const __ = options.translate || ((message: string) => message);
 
 	async function refreshCacheUsage() {
@@ -74,6 +76,20 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 			color: "warning",
 			timeout: 10000,
 		});
+	}
+
+	function announceUndecidedSales(requested: boolean) {
+		const count = options.getUndecidedOfflineInvoiceCount?.() || 0;
+		if (count && (requested || count > announcedUndecided)) {
+			options.toastStore?.show?.({
+				key: "undecided-sales",
+				title: `${count} sale${count > 1 ? "s need" : " needs"} your decision`,
+				detail: 'The till does not know whether they are in the system already. Open "Offline Invoices" and choose "Send" or "Already entered" for each sale.',
+				color: "warning",
+				timeout: -1,
+			});
+		}
+		announcedUndecided = count;
 	}
 
 	/** `requested`: the cashier asked for it, so whatever is not sent needs an explanation. */
@@ -119,6 +135,7 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 				timeout: 10000,
 			});
 		}
+		announceUndecidedSales(requested);
 		if (cashMovementResult?.synced) {
 			options.toastStore?.show?.({
 				title: `${cashMovementResult.synced} offline cash movement${cashMovementResult.synced > 1 ? "s" : ""} synced`,

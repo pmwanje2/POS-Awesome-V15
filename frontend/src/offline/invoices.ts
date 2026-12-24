@@ -4,6 +4,7 @@ import { ensureOfflineInvoiceRequest } from "./idempotency";
 import {
 	enqueueInvoiceOutboxEntry,
 	getInvoiceOutboxMode,
+	getLeftoverInvoiceCopies,
 	removeInvoiceOutboxEntry,
 	syncInvoiceOutboxResource,
 	shouldWriteInvoiceOutbox,
@@ -13,9 +14,11 @@ import { updateLocalStock } from "./stock";
 import {
 	claimRetryableQueueEntries,
 	clearWriteQueueEntries,
+	enqueueUndecidedEntry,
 	enqueueWriteQueueEntry,
 	getQueuedPayloadCount,
 	getQueuedPayloadSnapshots,
+	markWriteQueueEntryEntered,
 	markWriteQueueEntryFailed,
 	markWriteQueueEntrySynced,
 	retryWriteQueueEntry,
@@ -269,10 +272,22 @@ export async function retryOfflineInvoice(queueId: number) {
 	await retryWriteQueueEntry(INVOICE_ENTITY, queueId);
 }
 
+export async function markOfflineInvoiceEntered(queueId: number) {
+	await markWriteQueueEntryEntered(INVOICE_ENTITY, queueId);
+}
+
 /** Sales that used up their attempts and wait for somebody to try again. */
 export function getStuckOfflineInvoiceCount() {
 	return getOfflineInvoices().filter(
-		(entry: AnyRecord) => entry.status === "dead_letter",
+		(entry: AnyRecord) =>
+			entry.status === "dead_letter" && !entry.needs_decision,
+	).length;
+}
+
+/** Sales that may have been entered by hand. Only the cashier can decide. */
+export function getUndecidedOfflineInvoiceCount() {
+	return getOfflineInvoices().filter(
+		(entry: AnyRecord) => entry.needs_decision,
 	).length;
 }
 
@@ -332,6 +347,41 @@ function describeRefusedSale(
 	};
 }
 
+/**
+ * Nobody knows what became of a sale whose copy an earlier start left behind. The
+ * server is asked first. What it did not submit is shown to the cashier.
+ */
+async function reviewLeftoverSales() {
+	for (const copy of await getLeftoverInvoiceCopies()) {
+		let onServer: AnyRecord | null = null;
+		try {
+			const response = await frappe.call({
+				method: "posawesome.posawesome.api.offline_sync.invoices.find_invoice_outbox_entry",
+				args: {
+					client_request_id: copy.client_request_id,
+					pos_profile: copy.invoice?.pos_profile,
+				},
+			});
+			onServer = response?.message?.invoice || null;
+		} catch (error) {
+			// The next sync asks again.
+			if (isDeliveryProblem(error)) return;
+			console.error("Failed to look up a sale on the server", error);
+		}
+		if (!Number(onServer?.docstatus)) {
+			await enqueueUndecidedEntry(
+				INVOICE_ENTITY,
+				{ invoice: copy.invoice, data: copy.data },
+				{
+					created_at: copy.created_at,
+					server_draft: onServer?.name,
+				},
+			);
+		}
+		await removeInvoiceOutboxEntry(copy.client_request_id);
+	}
+}
+
 export type InvoiceSyncResult = {
 	pending: number;
 	synced: number;
@@ -371,6 +421,9 @@ export async function syncOfflineInvoices({
 	invoiceSyncInProgress = true;
 	try {
 		await syncOfflineCustomers();
+		if (!shouldWriteInvoiceOutbox() && !isOffline()) {
+			await reviewLeftoverSales();
+		}
 
 		const invoices = getOfflineInvoices();
 		if (!invoices.length) {

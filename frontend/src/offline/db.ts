@@ -1442,7 +1442,7 @@ function describeWaitingOfflineWork(
 		);
 		if (stuckSales.length) {
 			sentences.push(
-				'Open "Offline Invoices" and choose "Try again" to send a sale again.',
+				'Open "Offline Invoices" and choose "Try again" or "Send" to send a sale.',
 			);
 		}
 		if (stuckSales.length < stuck.length) {

@@ -84,45 +84,72 @@
 
 						<!-- Enhanced Invoices Table -->
 						<div v-else class="table-container">
-							<div v-if="stuckSales.length" class="stuck-sales mb-6">
-								<h4 class="text-h6 text-error mb-1">
-									{{ __("No longer sent automatically") }}
-								</h4>
-								<p class="text-body-2 mb-3">
-									{{
-										__(
-											'The server refused these sales five times. Solve the cause, then choose "Try again". Do not ring them up again.',
-										)
-									}}
-								</p>
+							<div v-for="list in stoppedSales" :key="list.name" class="stuck-sales mb-6">
+								<h4 class="text-h6 text-error mb-1">{{ list.title }}</h4>
+								<p class="text-body-2 mb-3">{{ list.text }}</p>
 								<div
-									v-for="sale in stuckSales"
+									v-for="sale in list.sales"
 									:key="sale.queue_id"
 									class="stuck-sale"
-									data-test="stuck-sale"
+									:data-test="`${list.name}-sale`"
 								>
 									<div class="stuck-sale__text">
 										<div class="font-weight-medium">
 											{{ sale.invoice.customer_name || sale.invoice.customer }},
-											{{ sale.invoice.posting_date }},
-											{{ currencySymbol(sale.invoice.currency) }}
+											{{ saleTime(sale) }}, {{ currencySymbol(sale.invoice.currency) }}
 											{{
 												formatCurrency(
 													sale.invoice.grand_total || sale.invoice.rounded_total,
 												)
 											}}
 										</div>
+										<div class="text-body-2">{{ saleItems(sale) }}</div>
+										<div v-if="!canBeSent(sale)" class="text-body-2">
+											{{ __("This is not a sale. Enter it again if it is missing:") }}
+											{{ sale.invoice.doctype }}
+										</div>
+										<div v-if="sale.server_draft" class="text-caption">
+											{{ __("Saved, not completed") }}: {{ sale.server_draft }}
+										</div>
 										<div class="text-error">{{ sale.last_error }}</div>
 									</div>
-									<v-btn
-										color="primary"
-										prepend-icon="mdi-refresh"
-										data-test="try-again"
-										:disabled="retrying"
-										@click="tryAgain(sale)"
-									>
-										{{ __("Try again") }}
-									</v-btn>
+									<template v-if="confirming === sale.queue_id">
+										<span class="text-body-2">
+											{{ __("Is it in the system? The till will not send it.") }}
+										</span>
+										<v-btn
+											color="error"
+											data-test="confirm-entered"
+											:disabled="busy"
+											@click="markEntered(sale)"
+										>
+											{{ __("Yes, already entered") }}
+										</v-btn>
+										<v-btn variant="text" data-test="back" @click="confirming = null">
+											{{ __("Back") }}
+										</v-btn>
+									</template>
+									<template v-else>
+										<v-btn
+											v-if="canBeSent(sale)"
+											color="primary"
+											:prepend-icon="list.icon"
+											:data-test="list.action"
+											:disabled="busy"
+											@click="send(sale)"
+										>
+											{{ list.actionLabel }}
+										</v-btn>
+										<v-btn
+											v-if="list.canBeEntered"
+											variant="outlined"
+											data-test="already-entered"
+											:disabled="busy"
+											@click="confirming = sale.queue_id"
+										>
+											{{ __("Already entered") }}
+										</v-btn>
+									</template>
 								</div>
 							</div>
 
@@ -233,7 +260,12 @@
 <script setup>
 import { computed, ref, watch } from "vue";
 import { formatUtils } from "../format";
-import { getOfflineInvoices, retryOfflineInvoice } from "../../offline/index";
+import {
+	getOfflineInvoices,
+	getPendingOfflineInvoiceCount,
+	markOfflineInvoiceEntered,
+	retryOfflineInvoice,
+} from "../../offline/index";
 
 defineOptions({
 	name: "OfflineInvoicesDialog",
@@ -262,8 +294,38 @@ const currency_precision = ref(2);
 
 const dialog = ref(props.modelValue);
 const invoices = ref([]);
-const retrying = ref(false);
-const stuckSales = computed(() => invoices.value.filter((entry) => entry.status === "dead_letter"));
+const busy = ref(false);
+/** The sale for which the cashier is asked once more. */
+const confirming = ref(null);
+const stoppedSales = computed(() => {
+	const stopped = invoices.value.filter((entry) => entry.status === "dead_letter");
+	return [
+		{
+			name: "undecided",
+			title: __("Please decide about these sales"),
+			text: __(
+				"The till does not know whether these sales are in the system already. Somebody may have entered them by hand. Check first, then choose for each sale.",
+			),
+			sales: stopped.filter((entry) => entry.needs_decision),
+			action: "send",
+			actionLabel: __("Send"),
+			icon: "mdi-send",
+			canBeEntered: true,
+		},
+		{
+			name: "stuck",
+			title: __("No longer sent automatically"),
+			text: __(
+				'The server refused these sales five times. Solve the cause, then choose "Try again". Do not ring them up again.',
+			),
+			sales: stopped.filter((entry) => !entry.needs_decision),
+			action: "try-again",
+			actionLabel: __("Try again"),
+			icon: "mdi-refresh",
+			canBeEntered: Boolean(props.posProfile.posa_allow_delete_offline_invoice),
+		},
+	].filter((list) => list.sales.length);
+});
 const waitingSales = computed(() => invoices.value.filter((entry) => entry.status !== "dead_letter"));
 const headers = [
 	{
@@ -342,6 +404,21 @@ function currencySymbol(currency) {
 	return get_currency_symbol?.(currency);
 }
 
+function saleTime(sale) {
+	return sale.created_at ? new Date(sale.created_at).toLocaleString() : sale.invoice.posting_date;
+}
+
+function saleItems(sale) {
+	return (sale.invoice.items || [])
+		.map((item) => `${item.qty} x ${item.item_name || item.item_code}`)
+		.join(", ");
+}
+
+/** Orders and quotations of older versions must not become a sale. */
+function canBeSent(sale) {
+	return ["Sales Invoice", "POS Invoice"].includes(sale.invoice.doctype || "Sales Invoice");
+}
+
 function statusLabel(entry) {
 	if (entry.server_draft) return __("Saved, not completed");
 	return entry.last_error ? __("Not sent yet") : __("Waiting");
@@ -351,16 +428,20 @@ function loadInvoices() {
 	invoices.value = getOfflineInvoices();
 }
 
-async function tryAgain(sale) {
-	retrying.value = true;
+async function decide(change, event) {
+	busy.value = true;
 	try {
-		await retryOfflineInvoice(sale.queue_id);
+		await change();
+		confirming.value = null;
 		loadInvoices();
-		emit("sync-all");
+		emit(event, getPendingOfflineInvoiceCount());
 	} finally {
-		retrying.value = false;
+		busy.value = false;
 	}
 }
+
+const send = (sale) => decide(() => retryOfflineInvoice(sale.queue_id), "sync-all");
+const markEntered = (sale) => decide(() => markOfflineInvoiceEntered(sale.queue_id), "deleted");
 </script>
 
 <style>
