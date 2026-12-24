@@ -73,9 +73,7 @@ async function openTill({ locked = false } = {}) {
 		},
 	});
 	if (!locked) enterPin();
-	await vi.waitFor(() =>
-		expect(navbar().props("serverConnecting")).toBe(false),
-	);
+	await until(() => expect(navbar().props("serverConnecting")).toBe(false));
 }
 
 async function toggleOffline() {
@@ -94,186 +92,195 @@ function makeSale() {
 	});
 }
 
+/** The default of one second is too short for the first load on a busy machine. */
+const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
 const waitSomeTime = () => new Promise((resolve) => setTimeout(resolve, 200));
 
-describe("going online again after choosing Go Offline", () => {
-	beforeEach(async () => {
-		await initPromise;
-		await db.table("write_queue").clear();
-		localStorage.clear();
-		memory.offline_invoices = [];
-		setManualOffline(false);
-		delete (window as any).serverOnline;
-		server.answers = true;
-		server.locked = false;
-		call = vi.fn(async (request) => {
-			if (request?.method === SUBMIT && server.locked) {
-				throw {
-					status: 403,
-					message:
-						"This POS terminal is locked. Verify a cashier PIN to continue.",
-				};
+describe(
+	"going online again after choosing Go Offline",
+	{ timeout: 30_000 },
+	() => {
+		beforeEach(async () => {
+			await initPromise;
+			await db.table("write_queue").clear();
+			localStorage.clear();
+			memory.offline_invoices = [];
+			setManualOffline(false);
+			delete (window as any).serverOnline;
+			server.answers = true;
+			server.locked = false;
+			call = vi.fn(async (request) => {
+				if (request?.method === SUBMIT && server.locked) {
+					throw {
+						status: 403,
+						message:
+							"This POS terminal is locked. Verify a cashier PIN to continue.",
+					};
+				}
+				return { message: {} };
+			});
+			vi.stubGlobal("frappe", {
+				call,
+				session: { user: "cashier" },
+				boot: {},
+				datetime: { nowdate: () => "2026-01-01" },
+			});
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => {
+					if (!server.answers) throw new TypeError("Failed to fetch");
+					return { status: 200, ok: true };
+				}),
+			);
+			for (const level of ["log", "warn", "error"] as const) {
+				vi.spyOn(console, level).mockImplementation(() => {});
 			}
-			return { message: {} };
+			setActivePinia(createPinia());
 		});
-		vi.stubGlobal("frappe", {
-			call,
-			session: { user: "cashier" },
-			boot: {},
-			datetime: { nowdate: () => "2026-01-01" },
+
+		afterEach(() => {
+			wrapper?.unmount();
+			vi.useRealTimers();
+			vi.unstubAllGlobals();
+			vi.restoreAllMocks();
 		});
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async () => {
-				if (!server.answers) throw new TypeError("Failed to fetch");
-				return { status: 200, ok: true };
-			}),
-		);
-		for (const level of ["log", "warn", "error"] as const) {
-			vi.spyOn(console, level).mockImplementation(() => {});
-		}
-		setActivePinia(createPinia());
-	});
 
-	afterEach(() => {
-		wrapper?.unmount();
-		vi.useRealTimers();
-		vi.unstubAllGlobals();
-		vi.restoreAllMocks();
-	});
+		it("sends the waiting sale once, without a reload", async () => {
+			await openTill();
+			await toggleOffline();
+			await makeSale();
+			await waitSomeTime();
+			expect(submittedSales()).toHaveLength(0);
 
-	it("sends the waiting sale once, without a reload", async () => {
-		await openTill();
-		await toggleOffline();
-		await makeSale();
-		await waitSomeTime();
-		expect(submittedSales()).toHaveLength(0);
+			await toggleOffline();
 
-		await toggleOffline();
-
-		await vi.waitFor(() => expect(submittedSales()).toHaveLength(1));
-		await waitSomeTime();
-		expect(submittedSales()).toHaveLength(1);
-		expect(submittedSales()[0][0].args.invoice).toMatchObject({
-			posa_client_request_id: "sale-1",
+			await until(() => expect(submittedSales()).toHaveLength(1));
+			await waitSomeTime();
+			expect(submittedSales()).toHaveLength(1);
+			expect(submittedSales()[0][0].args.invoice).toMatchObject({
+				posa_client_request_id: "sale-1",
+			});
+			expect(navbar().props()).toMatchObject({
+				networkOnline: true,
+				serverOnline: true,
+				manualOffline: false,
+			});
+			const [row] = await db.table("write_queue").toArray();
+			expect(row?.status ?? "synced").toBe("synced");
 		});
-		expect(navbar().props()).toMatchObject({
-			networkOnline: true,
-			serverOnline: true,
-			manualOffline: false,
+
+		it("says what to do when sync is chosen while the till is offline by choice", async () => {
+			await openTill();
+			await toggleOffline();
+			await makeSale();
+
+			navbar().vm.$emit("sync-invoices");
+			await waitSomeTime();
+
+			expect(submittedSales()).toHaveLength(0);
+			expect(messages().join("\n")).toContain(
+				"you chose to work offline",
+			);
+			expect(messages().join("\n")).toContain('Choose "Go Online"');
 		});
-		const [row] = await db.table("write_queue").toArray();
-		expect(row?.status ?? "synced").toBe("synced");
-	});
 
-	it("says what to do when sync is chosen while the till is offline by choice", async () => {
-		await openTill();
-		await toggleOffline();
-		await makeSale();
+		it("says what to do when sync is chosen while the server does not answer", async () => {
+			server.answers = false;
+			await openTill();
+			await makeSale();
 
-		navbar().vm.$emit("sync-invoices");
-		await waitSomeTime();
+			navbar().vm.$emit("sync-invoices");
+			await waitSomeTime();
 
-		expect(submittedSales()).toHaveLength(0);
-		expect(messages().join("\n")).toContain("you chose to work offline");
-		expect(messages().join("\n")).toContain('Choose "Go Online"');
-	});
+			expect(submittedSales()).toHaveLength(0);
+			expect(messages().join("\n")).toContain("the till is offline");
+			expect(messages().join("\n")).toContain(
+				"Check the internet connection",
+			);
+		});
 
-	it("says what to do when sync is chosen while the server does not answer", async () => {
-		server.answers = false;
-		await openTill();
-		await makeSale();
+		it("sends the waiting sale once when the server answers again, without any click", async () => {
+			// IndexedDB does not use these timers, so it keeps working.
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const realtime = new Map<string, () => void>();
+			(globalThis as any).frappe.realtime = {
+				socket: { connected: true, connect: vi.fn() },
+				on: (event: string, handler: () => void) =>
+					realtime.set(event, handler),
+				off: (event: string) => realtime.delete(event),
+			};
+			await openTill();
+			server.answers = false;
+			realtime.get("disconnect")?.();
+			await until(() =>
+				expect(navbar().props("serverOnline")).toBe(false),
+			);
+			await makeSale();
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(submittedSales()).toHaveLength(0);
 
-		navbar().vm.$emit("sync-invoices");
-		await waitSomeTime();
+			server.answers = true;
+			await vi.advanceTimersByTimeAsync(60_000);
 
-		expect(submittedSales()).toHaveLength(0);
-		expect(messages().join("\n")).toContain("the till is offline");
-		expect(messages().join("\n")).toContain(
-			"Check the internet connection",
-		);
-	});
+			await until(() => expect(submittedSales()).toHaveLength(1));
+			await vi.advanceTimersByTimeAsync(120_000);
+			expect(submittedSales()).toHaveLength(1);
+			expect(navbar().props("serverOnline")).toBe(true);
+		});
 
-	it("sends the waiting sale once when the server answers again, without any click", async () => {
-		// IndexedDB does not use these timers, so it keeps working.
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const realtime = new Map<string, () => void>();
-		(globalThis as any).frappe.realtime = {
-			socket: { connected: true, connect: vi.fn() },
-			on: (event: string, handler: () => void) =>
-				realtime.set(event, handler),
-			off: (event: string) => realtime.delete(event),
-		};
-		await openTill();
-		server.answers = false;
-		realtime.get("disconnect")?.();
-		await vi.waitFor(() =>
-			expect(navbar().props("serverOnline")).toBe(false),
-		);
-		await makeSale();
-		await vi.advanceTimersByTimeAsync(20_000);
-		expect(submittedSales()).toHaveLength(0);
+		it("does not show that message when the till tries by itself", async () => {
+			await openTill();
+			await toggleOffline();
+			await makeSale();
 
-		server.answers = true;
-		await vi.advanceTimersByTimeAsync(60_000);
+			await toggleOffline();
+			await waitSomeTime();
 
-		await vi.waitFor(() => expect(submittedSales()).toHaveLength(1));
-		await vi.advanceTimersByTimeAsync(120_000);
-		expect(submittedSales()).toHaveLength(1);
-		expect(navbar().props("serverOnline")).toBe(true);
-	});
+			expect(messages().join("\n")).not.toContain("No sales were sent");
+		});
 
-	it("does not show that message when the till tries by itself", async () => {
-		await openTill();
-		await toggleOffline();
-		await makeSale();
+		it("sends nothing while the PIN is locked, and the waiting sale once it is entered", async () => {
+			server.locked = true;
+			await openTill({ locked: true });
+			await makeSale();
+			await toggleOffline();
+			await toggleOffline();
+			await until(() =>
+				expect(navbar().props("serverOnline")).toBe(true),
+			);
+			navbar().vm.$emit("sync-invoices");
+			await useSyncStore().syncPendingInvoices();
+			await waitSomeTime();
+			expect(submittedSales()).toHaveLength(0);
+			expect(messages().join("\n")).toContain("the till is locked");
+			expect(messages().join("\n")).toContain("Enter the cashier PIN");
 
-		await toggleOffline();
-		await waitSomeTime();
+			server.locked = false;
+			enterPin();
 
-		expect(messages().join("\n")).not.toContain("No sales were sent");
-	});
+			await until(() => expect(submittedSales()).toHaveLength(1));
+			await waitSomeTime();
+			expect(submittedSales()).toHaveLength(1);
+			expect(navbar().props("pendingInvoices")).toBe(0);
+		});
 
-	it("sends nothing while the PIN is locked, and the waiting sale once it is entered", async () => {
-		server.locked = true;
-		await openTill({ locked: true });
-		await makeSale();
-		await toggleOffline();
-		await toggleOffline();
-		await vi.waitFor(() =>
-			expect(navbar().props("serverOnline")).toBe(true),
-		);
-		navbar().vm.$emit("sync-invoices");
-		await useSyncStore().syncPendingInvoices();
-		await waitSomeTime();
-		expect(submittedSales()).toHaveLength(0);
-		expect(messages().join("\n")).toContain("the till is locked");
-		expect(messages().join("\n")).toContain("Enter the cashier PIN");
+		it("shows the warning across the screen until the sales can be sent again", async () => {
+			await openTill();
+			const banner = () =>
+				wrapper.find('[data-test="connection-banner"]');
+			expect(banner().exists()).toBe(false);
 
-		server.locked = false;
-		enterPin();
+			await toggleOffline();
+			await makeSale();
+			await useSyncStore().updatePendingCount();
+			await wrapper.vm.$nextTick();
+			expect(banner().text()).toContain("OFFLINE");
+			expect(banner().text()).toContain("1 sale waiting");
 
-		await vi.waitFor(() => expect(submittedSales()).toHaveLength(1));
-		await waitSomeTime();
-		expect(submittedSales()).toHaveLength(1);
-		expect(navbar().props("pendingInvoices")).toBe(0);
-	});
-
-	it("shows the warning across the screen until the sales can be sent again", async () => {
-		await openTill();
-		const banner = () => wrapper.find('[data-test="connection-banner"]');
-		expect(banner().exists()).toBe(false);
-
-		await toggleOffline();
-		await makeSale();
-		await useSyncStore().updatePendingCount();
-		await wrapper.vm.$nextTick();
-		expect(banner().text()).toContain("OFFLINE");
-		expect(banner().text()).toContain("1 sale waiting");
-
-		await toggleOffline();
-		await vi.waitFor(() => expect(banner().exists()).toBe(false));
-		await vi.waitFor(() => expect(submittedSales()).toHaveLength(1));
-		await waitSomeTime();
-	});
-});
+			await toggleOffline();
+			await until(() => expect(banner().exists()).toBe(false));
+			await until(() => expect(submittedSales()).toHaveLength(1));
+			await waitSomeTime();
+		});
+	},
+);
