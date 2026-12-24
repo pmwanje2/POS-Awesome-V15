@@ -234,7 +234,8 @@ describe(
 			await makeSale();
 
 			await toggleOffline();
-			await waitSomeTime();
+			// Otherwise this sale is sent during the next test.
+			await until(() => expect(submittedSales()).toHaveLength(1));
 
 			expect(messages().join("\n")).not.toContain("No sales were sent");
 		});
