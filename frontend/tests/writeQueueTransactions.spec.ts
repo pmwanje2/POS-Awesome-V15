@@ -236,13 +236,14 @@ describe("write queue transaction safety", () => {
 
 		expect(sortByTxStates[0]).toBe(true);
 		expect(putTxStates).toEqual([true, true, true]);
+		// The entry whose last attempt is the longest ago comes first.
 		expect(claimed.map((entry: SeedEntry) => entry.queue_id)).toEqual([
-			1, 2, 4,
+			1, 4, 2,
 		]);
 		expect(
 			claimed.every((entry: SeedEntry) => entry.status === "syncing"),
 		).toBe(true);
-		expect(claimed[1]?.last_error).toBe("Recovered stale sync lease");
+		expect(claimed[2]?.last_error).toBe("Recovered stale sync lease");
 		expect(rows.find((entry) => entry.queue_id === 3)?.status).toBe(
 			"syncing",
 		);
