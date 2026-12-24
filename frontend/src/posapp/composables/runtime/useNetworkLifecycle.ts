@@ -154,8 +154,8 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 
 	/**
 	 * The only periodic check. While the till is offline it asks the server again,
-	 * slowing down to RECHECK_MAX_MS. Without a realtime connection nothing would
-	 * report a lost server, so an online till keeps asking as well. Frappe's socket
+	 * slowing down to RECHECK_MAX_MS. An online till also keeps asking, because the
+	 * realtime connection can work while the application is down. Frappe's socket
 	 * client gives up after three attempts, so the connection is restarted here.
 	 * Each pause is shortened by a random part, because tills that lose the server
 	 * together would otherwise all come back in the same second.
@@ -167,14 +167,17 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 			const online =
 				options.networkOnline.value && options.serverOnline.value;
 			const chosenOffline = options.isManualOffline();
-			recheckDelay =
-				online || chosenOffline
-					? RECHECK_MIN_MS
+			if (chosenOffline || (online && realtimeDown)) {
+				recheckDelay = RECHECK_MIN_MS;
+			} else {
+				recheckDelay = online
+					? RECHECK_MAX_MS
 					: Math.min(recheckDelay * 2, RECHECK_MAX_MS);
+			}
 			if (!chosenOffline && realtimeDown) {
 				options.realtime?.socket?.connect?.();
 			}
-			if (!chosenOffline && (!online || realtimeDown)) {
+			if (!chosenOffline) {
 				// An online till goes offline only after repeated failures.
 				void runConnectivityCheck(
 					{ forceImmediate: !online },
@@ -321,20 +324,29 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 					options.eventBus?.emit?.("server-online");
 					void options.onSyncInvoices?.();
 					options.onEvaluateBootstrap?.({ allowPrompt: false });
+				} else if (oldVal && !newVal) {
+					restartRecheck();
 				}
 			}),
 		];
 
-		registerRealtime("connect", () => {
+		const handleRealtimeUp = () => {
 			realtimeDown = false;
 			if (options.isManualOffline()) return;
-			options.serverOnline.value = true;
-			(window as any).serverOnline = true;
-			setConnecting(false);
-		});
+			// The realtime server also accepts connections while the application is down.
+			void runConnectivityCheck(
+				{ forceImmediate: true },
+				!options.serverOnline.value,
+			).catch((error) => {
+				console.warn("Realtime network health check failed", error);
+			});
+		};
+
+		registerRealtime("connect", handleRealtimeUp);
 		registerRealtime("disconnect", () => {
 			realtimeDown = true;
 			if (options.isManualOffline()) return;
+			restartRecheck();
 			// The realtime channel can fail while the server still takes sales.
 			void runConnectivityCheck({ forceImmediate: true }).catch(
 				(error) => {
@@ -346,12 +358,11 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 			setConnecting(true);
 		});
 		registerRealtime("reconnect", () => {
-			realtimeDown = false;
-			if (options.isManualOffline()) return;
-			options.serverOnline.value = true;
-			(window as any).serverOnline = true;
-			setConnecting(false);
-			void options.onConnectivityRecovered?.();
+			handleRealtimeUp();
+			// After an outage the check does this once the application answers.
+			if (options.serverOnline.value) {
+				void options.onConnectivityRecovered?.();
+			}
 		});
 		reconcileCurrentState();
 		restartRecheck();
