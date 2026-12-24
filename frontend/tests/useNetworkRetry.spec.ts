@@ -11,6 +11,12 @@ import {
 	manualNetworkRetry,
 } from "../src/posapp/composables/core/useNetwork";
 
+const PONG = {
+	status: 200,
+	ok: true,
+	json: async () => ({ message: "pong" }),
+};
+
 describe("manual network retry", () => {
 	beforeEach(() => {
 		localStorage.clear();
@@ -63,10 +69,7 @@ describe("manual network retry", () => {
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(() =>
-				Promise.resolve({
-					status: 200,
-					ok: true,
-				}),
+				Promise.resolve(PONG),
 			),
 		);
 
@@ -92,7 +95,7 @@ describe("manual network retry", () => {
 			vi.fn((input: RequestInfo | URL) =>
 				String(input).includes("google.com")
 					? Promise.reject(new Error("internet unavailable"))
-					: Promise.resolve({ status: 200, ok: true }),
+					: Promise.resolve(PONG),
 			),
 		);
 		const vm: any = {
@@ -123,7 +126,7 @@ describe("manual network retry", () => {
 		});
 		vi.stubGlobal(
 			"fetch",
-			vi.fn(() => Promise.resolve({ status: 200, ok: true })),
+			vi.fn(() => Promise.resolve(PONG)),
 		);
 		const vm: any = {
 			networkOnline: false,

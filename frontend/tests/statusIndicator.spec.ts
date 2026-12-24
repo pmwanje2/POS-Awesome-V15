@@ -128,6 +128,33 @@ describe("StatusIndicator", () => {
 		);
 	});
 
+	it.each([
+		[true, false, "orange", "Server not reachable"],
+		[true, true, "green", "Online"],
+		[false, false, "red", "Offline"],
+	])(
+		"has a color that fits its text, also on an IP address (network %s, server %s)",
+		(networkOnline, serverOnline, color, text) => {
+			const wrapper = mount(StatusIndicator, {
+				props: { networkOnline, serverOnline, isIpHost: true },
+				global: {
+					components: {
+						VBtn: VBtnStub,
+						VIcon: VIconStub,
+						VTooltip: VTooltipStub,
+					},
+				},
+			});
+
+			const button = wrapper.get("button");
+			expect(button.attributes("color")).toBe(color);
+			expect(wrapper.get(".status-title-inline").text()).toBe(text);
+			expect(button.attributes("aria-label")?.startsWith("Connected")).toBe(
+				serverOnline,
+			);
+		},
+	);
+
 	describe("waiting sales", () => {
 		function mountIndicator(props: Record<string, unknown>) {
 			return mount(StatusIndicator, {

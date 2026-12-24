@@ -132,7 +132,11 @@ describe(
 				"fetch",
 				vi.fn(async () => {
 					if (!server.answers) throw new TypeError("Failed to fetch");
-					return { status: 200, ok: true };
+					return {
+						status: 200,
+						ok: true,
+						json: async () => ({ message: "pong" }),
+					};
 				}),
 			);
 			for (const level of ["log", "warn", "error"] as const) {

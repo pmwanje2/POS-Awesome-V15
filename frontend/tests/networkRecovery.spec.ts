@@ -36,6 +36,13 @@ function createRealtime(connected = true) {
 	};
 }
 
+/** What the application answers to a ping. */
+const PONG = {
+	status: 200,
+	ok: true,
+	json: async () => ({ message: "pong" }),
+};
+
 /** `application` answers for the server, `staticFiles` for the web server in front of it. */
 function stubServer(state: { application: boolean; staticFiles?: boolean }) {
 	const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -45,7 +52,7 @@ function stubServer(state: { application: boolean; staticFiles?: boolean }) {
 			? (state.staticFiles ?? state.application)
 			: state.application;
 		if (!up) throw new TypeError("Failed to fetch");
-		return { status: 200, ok: true };
+		return PONG;
 	});
 	vi.stubGlobal("fetch", fetchMock);
 	return fetchMock;
@@ -132,6 +139,27 @@ describe("a till comes back online by itself", () => {
 
 	it("does not take a static file for an answer from the server", async () => {
 		stubServer({ application: false, staticFiles: true });
+		const vm: any = {
+			networkOnline: true,
+			serverOnline: true,
+			$forceUpdate: vi.fn(),
+		};
+
+		await checkNetworkConnectivity.call(vm, { forceImmediate: true });
+
+		expect(vm.serverOnline).toBe(false);
+	});
+
+	it.each([
+		["the page of a network sign-in", 200, "<html>Sign in</html>"],
+		["another application", 200, '{"message":"hello"}'],
+		["a missing page", 404, "<html>Not Found</html>"],
+		["a proxy that refuses", 403, '{"message":"pong"}'],
+	])("does not take %s for the server", async (_, status, body) => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(body, { status })),
+		);
 		const vm: any = {
 			networkOnline: true,
 			serverOnline: true,
@@ -405,7 +433,7 @@ describe("a till comes back online by itself", () => {
 		await settle();
 		goOfflineByChoice(till);
 
-		answer({ status: 200, ok: true });
+		answer(PONG);
 		await settle();
 
 		expect(till.serverOnline.value).toBe(false);
