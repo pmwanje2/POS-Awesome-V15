@@ -12,7 +12,6 @@ import { updateLocalStock } from "./stock";
 import {
 	claimRetryableQueueEntries,
 	clearWriteQueueEntries,
-	deleteWriteQueueEntry,
 	enqueueWriteQueueEntry,
 	getQueuedPayloadCount,
 	getQueuedPayloadSnapshots,
@@ -249,10 +248,6 @@ export function getOfflineInvoices() {
 
 export async function clearOfflineInvoices() {
 	await clearWriteQueueEntries(INVOICE_ENTITY);
-}
-
-export async function deleteOfflineInvoice(queueId: number) {
-	await deleteWriteQueueEntry(INVOICE_ENTITY, queueId);
 }
 
 export async function retryOfflineInvoice(queueId: number) {

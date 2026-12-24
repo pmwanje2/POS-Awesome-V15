@@ -123,16 +123,6 @@
 									>
 										{{ __("Try again") }}
 									</v-btn>
-									<v-btn
-										v-if="posProfile.posa_allow_delete_offline_invoice"
-										icon="mdi-delete-outline"
-										color="error"
-										size="small"
-										variant="text"
-										class="delete-btn"
-										:aria-label="__('Delete offline invoice')"
-										@click="removeInvoice(sale)"
-									/>
 								</div>
 							</div>
 
@@ -195,24 +185,6 @@
 										{{ item.last_error }}
 									</div>
 								</template>
-
-								<template #item.actions="{ item }">
-									<v-btn
-										v-if="posProfile.posa_allow_delete_offline_invoice"
-										icon
-										color="error"
-										size="small"
-										variant="text"
-										@click="removeInvoice(item)"
-										class="delete-btn"
-										:aria-label="__('Delete offline invoice')"
-									>
-										<v-icon size="18">mdi-delete-outline</v-icon>
-										<v-tooltip activator="parent" location="top">
-											{{ __("Delete Invoice") }}
-										</v-tooltip>
-									</v-btn>
-								</template>
 							</v-data-table>
 						</div>
 					</v-container>
@@ -261,12 +233,7 @@
 <script setup>
 import { computed, ref, watch } from "vue";
 import { formatUtils } from "../format";
-import {
-	getOfflineInvoices,
-	deleteOfflineInvoice,
-	getPendingOfflineInvoiceCount,
-	retryOfflineInvoice,
-} from "../../offline/index";
+import { getOfflineInvoices, retryOfflineInvoice } from "../../offline/index";
 
 defineOptions({
 	name: "OfflineInvoicesDialog",
@@ -321,14 +288,7 @@ const headers = [
 		title: __("Status"),
 		value: "status",
 		align: "start",
-		width: "30%",
-	},
-	{
-		title: __("Actions"),
-		value: "actions",
-		align: "center",
-		width: "10%",
-		sortable: false,
+		width: "40%",
 	},
 ];
 
@@ -400,15 +360,6 @@ async function tryAgain(sale) {
 	} finally {
 		retrying.value = false;
 	}
-}
-
-async function removeInvoice(sale) {
-	if (!props.posProfile.posa_allow_delete_offline_invoice) {
-		return;
-	}
-	await deleteOfflineInvoice(sale.queue_id);
-	loadInvoices();
-	emit("deleted", getPendingOfflineInvoiceCount());
 }
 </script>
 
@@ -738,16 +689,6 @@ async function removeInvoice(sale) {
 .date-chip {
 	border-radius: var(--border-radius-sm);
 	font-weight: 500;
-}
-
-.delete-btn {
-	border-radius: var(--border-radius-sm);
-	transition: all 0.2s ease;
-}
-
-.delete-btn:hover {
-	background-color: rgba(244, 67, 54, 0.08);
-	transform: scale(1.05);
 }
 
 .close-btn {

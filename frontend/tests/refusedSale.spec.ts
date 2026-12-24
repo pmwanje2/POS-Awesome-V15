@@ -9,7 +9,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	db,
-	deleteOfflineInvoice,
 	enqueueInvoiceOutboxEntry,
 	getOfflineInvoices,
 	getPendingOfflineInvoiceCount,
@@ -296,22 +295,6 @@ describe("a waiting sale the server does not accept", () => {
 			expect(after.status).toBe(status);
 		},
 	);
-
-	it("deletes the chosen sale, not the one at the same place in the list", async () => {
-		await makeSale("sale-1");
-		await makeSale("sale-2");
-		const chosen = getOfflineInvoices().find(
-			(entry: any) => entry.invoice.posa_client_request_id === "sale-2",
-		);
-
-		await deleteOfflineInvoice(chosen.queue_id);
-
-		expect(
-			getOfflineInvoices().map(
-				(entry: any) => entry.invoice.posa_client_request_id,
-			),
-		).toEqual(["sale-1"]);
-	});
 
 	it("becomes one submitted sale when it is sent again", async () => {
 		await makeSale();
