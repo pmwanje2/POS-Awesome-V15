@@ -36,6 +36,7 @@ vi.mock("../src/posapp/composables/core/useRtl", () => ({
 
 import {
 	db,
+	enqueueInvoiceOutboxEntry,
 	initPromise,
 	memory,
 	saveOfflineInvoice,
@@ -103,6 +104,7 @@ describe(
 		beforeEach(async () => {
 			await initPromise;
 			await db.table("write_queue").clear();
+			await db.table("invoice_outbox").clear();
 			localStorage.clear();
 			memory.offline_invoices = [];
 			setManualOffline(false);
@@ -335,6 +337,37 @@ describe(
 				call.mockClear();
 				await passMinutes(10);
 				expect(call).not.toHaveBeenCalled();
+			});
+
+			it("asks about the copy of an online sale also while no sale is waiting", async () => {
+				const lookups = () =>
+					call.mock.calls.filter(([request]) =>
+						request?.method?.endsWith("find_invoice_outbox_entry"),
+					);
+				await enqueueInvoiceOutboxEntry({
+					invoice: {
+						customer: "CUST-1",
+						items: [],
+						posa_client_request_id: "copy-1",
+					},
+				});
+				await passMinutes(1.5);
+				// This or another tab may still be sending it.
+				expect(lookups()).toHaveLength(0);
+
+				await db.table("invoice_outbox").toCollection().modify({
+					updated_at: "2026-09-04T09:15:00.000Z",
+				});
+				await passMinutes(1.1);
+
+				await until(() =>
+					expect(messages().join("\n")).toContain(
+						"1 sale needs your decision",
+					),
+				);
+				expect(lookups()).toHaveLength(1);
+				await passMinutes(5);
+				expect(lookups()).toHaveLength(1);
 			});
 
 			it("sends and says nothing while the till is locked", async () => {

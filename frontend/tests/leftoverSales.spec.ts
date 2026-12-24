@@ -11,11 +11,13 @@ import {
 	getUndecidedOfflineInvoiceCount,
 	initPromise,
 	memory,
+	persistInvoiceIntentJournal,
 	retryOfflineInvoice,
 	saveOfflineInvoice,
 	setInvoiceOutboxMode,
 	syncOfflineInvoices,
 } from "../src/offline/index";
+import * as database from "../src/offline/db";
 
 const SUBMIT = "posawesome.posawesome.api.invoices.submit_invoice";
 const FIND =
@@ -206,6 +208,36 @@ describe("a copy of an online sale that an earlier start left behind", () => {
 		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 121_000);
 		await syncOfflineInvoices();
 		expect(calls(FIND)).toHaveLength(1);
+	});
+
+	it("keeps its own time when the page is loaded again", async () => {
+		persistInvoiceIntentJournal(sale());
+		await leaveCopy();
+		// The page was closed before this one was in the database.
+		persistInvoiceIntentJournal(sale({ posa_client_request_id: "sale-2" }));
+
+		// The page registers this for its start.
+		let recoverCopies = async () => {};
+		vi.resetModules();
+		vi.doMock("../src/offline/db", () => ({
+			...database,
+			registerPostHydrationTask: (task: typeof recoverCopies) => {
+				recoverCopies = task;
+			},
+		}));
+		await import("../src/offline/invoiceOutbox");
+		vi.doUnmock("../src/offline/db");
+		await recoverCopies();
+
+		expect(
+			await db.table("invoice_outbox").orderBy("outbox_id").toArray(),
+		).toEqual([
+			expect.objectContaining({
+				client_request_id: "sale-1",
+				updated_at: MADE_AT,
+			}),
+			expect.objectContaining({ client_request_id: "sale-2" }),
+		]);
 	});
 
 	it("does not touch entries of the outbox modes", async () => {
