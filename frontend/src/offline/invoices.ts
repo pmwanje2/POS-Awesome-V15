@@ -383,6 +383,14 @@ function describeCancelledSale(
 		: null;
 }
 
+/** Whether a sync has copies of online sales to look up. */
+export async function hasLeftoverSales() {
+	return (
+		!shouldWriteInvoiceOutbox() &&
+		(await getLeftoverInvoiceCopies()).length > 0
+	);
+}
+
 /**
  * Nobody knows what became of a sale whose copy an earlier start left behind. The
  * server is asked first. What it did not submit is shown to the cashier.

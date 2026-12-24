@@ -26,6 +26,7 @@ type UseQueueMetricsOptions = {
 	getStuckOfflineInvoiceCount?: () => number;
 	getUndecidedOfflineInvoiceCount?: () => number;
 	getPendingOfflineCashMovementCount?: () => number;
+	hasLeftoverSales?: () => Promise<boolean>;
 	syncOfflineInvoices?: (options: { automatic: boolean }) => Promise<any>;
 	syncOfflineCashMovements?: () => Promise<any>;
 	isOffline?: () => boolean;
@@ -183,6 +184,13 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 		syncTotals.value = result || syncTotals.value;
 	}
 
+	async function runRegularSync() {
+		if (options.isOffline?.() || options.isLocked?.()) return;
+		if (countWaitingSales() > 0 || (await options.hasLeftoverSales?.())) {
+			await syncQueues({ quiet: true });
+		}
+	}
+
 	/**
 	 * Nothing else sends a waiting sale while the till stays online, for example after a
 	 * reload during a sync. The random part keeps many tills apart.
@@ -191,15 +199,9 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 		regularSyncTimer = setTimeout(
 			() => {
 				scheduleRegularSync();
-				if (
-					countWaitingSales() > 0 &&
-					!options.isOffline?.() &&
-					!options.isLocked?.()
-				) {
-					void syncQueues({ quiet: true }).catch((error) => {
-						console.error("Regular sync failed", error);
-					});
-				}
+				void runRegularSync().catch((error) => {
+					console.error("Regular sync failed", error);
+				});
 			},
 			REGULAR_SYNC_MS * (0.75 + Math.random() / 2),
 		);

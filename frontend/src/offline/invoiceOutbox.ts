@@ -141,11 +141,14 @@ async function recoverInvoiceIntentJournal() {
 		}
 	}
 	for (const entry of entries) {
-		await enqueueInvoiceOutboxEntry(entry);
+		await enqueueInvoiceOutboxEntry(entry, { isNewAttempt: false });
 	}
 }
 
-export async function enqueueInvoiceOutboxEntry(entry: AnyRecord) {
+export async function enqueueInvoiceOutboxEntry(
+	entry: AnyRecord,
+	{ isNewAttempt = true } = {},
+) {
 	await ensureOutboxReady();
 	const cleanEntry = cloneSerializable(entry);
 	const clientRequestId = getClientRequestId(cleanEntry);
@@ -164,7 +167,7 @@ export async function enqueueInvoiceOutboxEntry(entry: AnyRecord) {
 				...existing,
 				invoice: cleanEntry.invoice,
 				data: cleanEntry.data || {},
-				updated_at: nowIso(),
+				updated_at: isNewAttempt ? nowIso() : existing.updated_at,
 			};
 			await table.put(refreshed);
 			return refreshed;
