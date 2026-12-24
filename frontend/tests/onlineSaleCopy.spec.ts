@@ -198,6 +198,52 @@ describe("the copy of a sale that is submitted online", () => {
 		expect(message.detail).toContain("Do not ring it up again");
 	});
 
+	it("takes the goods of a waiting sale off the stock of this till", async () => {
+		memory.local_stock_cache = { "ITEM-1": { actual_qty: 5 } };
+
+		await sell(
+			{ [SUBMIT]: { status: 0 } },
+			{ invoice: { update_stock: 1 } },
+		);
+
+		expect(memory.local_stock_cache["ITEM-1"].actual_qty).toBe(4);
+	});
+
+	it.each([
+		["a return whose amounts are negative already", 1, -50],
+		["a sale", 0, 50],
+	])(
+		"is not sent in a loop when the server wants negative amounts for %s",
+		async (_, is_return, amount) => {
+			vi.useFakeTimers({ toFake: ["setTimeout"] });
+			try {
+				const sale = sell(
+					{
+						[SUBMIT]: {
+							status: 417,
+							reason: "Row #1: Amount must be negative",
+						},
+					},
+					{
+						invoice: {
+							is_return,
+							payments: [{ mode_of_payment: "Cash", amount }],
+						},
+					},
+				).catch((error) => error);
+				await vi.advanceTimersByTimeAsync(3_000);
+
+				const calls = (frappe.call as any).mock.calls;
+				expect(
+					calls.filter(([{ method }]: any) => method === SUBMIT),
+				).toHaveLength(1);
+				expect((await sale).message).toContain("must be negative");
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
 	it("is sent as the same sale later", async () => {
 		await sell({ [SUBMIT]: { status: 0 } });
 		const [waiting] = getOfflineInvoices();
