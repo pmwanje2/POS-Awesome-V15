@@ -1326,26 +1326,127 @@ export function toggleManualOffline() {
 	setManualOffline(!memory.manual_offline);
 }
 
-export async function assertOfflineDataCanBeCleared() {
+const INVOICE_INTENT_PREFIX = "posa_invoice_intent_";
+
+const WAITING_WORK_NAMES: Record<string, [string, string]> = {
+	invoice: ["sale", "sales"],
+	payment: ["payment", "payments"],
+	customer: ["customer", "customers"],
+	cash_movement: ["cash movement", "cash movements"],
+};
+
+const LEGACY_QUEUE_ENTITY: Record<string, string> = {
+	offline_invoices: "invoice",
+	offline_payments: "payment",
+	offline_customers: "customer",
+	offline_cash_movements: "cash_movement",
+};
+
+/**
+ * Work the server has not confirmed. One sale can be stored in the write queue,
+ * the invoice outbox and the intent journal, so entries are keyed by request ID.
+ * The value tells whether every stored copy has used up its automatic attempts.
+ */
+async function readWaitingOfflineWork() {
 	if (!db.isOpen()) await db.open();
 	const [writes, outbox, legacy] = await Promise.all([
 		db.table("write_queue").toArray(),
 		db.table("invoice_outbox").toArray(),
 		db.table("queue").toArray(),
 	]);
-	const pending =
-		writes.some((row) => row.status !== "synced") ||
-		outbox.some((row) => row.status !== "acknowledged") ||
-		legacy.some((row) => Array.isArray(row.value) && row.value.length);
-	const journals =
-		typeof localStorage !== "undefined" &&
-		Object.keys(localStorage).some((key) =>
-			key.startsWith("posa_invoice_intent_"),
+	const waiting = new Map<string, boolean>();
+	const add = (entity: string, id: unknown, exhausted: boolean) => {
+		const key = `${entity}:${id}`;
+		waiting.set(key, exhausted && (waiting.get(key) ?? true));
+	};
+	const requestId = (entry: AnyRecord) =>
+		entry?.invoice?.posa_client_request_id;
+
+	for (const row of writes) {
+		if (row.status === "synced") continue;
+		add(
+			row.entity_type,
+			requestId(row.payload) || row.idempotency_key || row.queue_id,
+			row.status === "dead_letter",
 		);
-	if (pending || journals)
+	}
+	for (const row of legacy) {
+		if (!Array.isArray(row.value)) continue;
+		row.value.forEach((entry: AnyRecord, index: number) =>
+			add(
+				LEGACY_QUEUE_ENTITY[row.key] || "invoice",
+				requestId(entry) || entry?.idempotency_key || `#${index}`,
+				false,
+			),
+		);
+	}
+	for (const row of outbox) {
+		if (row.status === "acknowledged") continue;
+		add("invoice", row.client_request_id, row.status === "dead_letter");
+	}
+	if (typeof localStorage !== "undefined") {
+		for (const key of Object.keys(localStorage)) {
+			if (!key.startsWith(INVOICE_INTENT_PREFIX)) continue;
+			const id = decodeURIComponent(
+				key.slice(INVOICE_INTENT_PREFIX.length),
+			);
+			if (!waiting.has(`invoice:${id}`)) add("invoice", id, false);
+		}
+	}
+	for (const row of outbox) {
+		if (row.status === "acknowledged") {
+			waiting.delete(`invoice:${row.client_request_id}`);
+		}
+	}
+	return waiting;
+}
+
+function describeWaitingOfflineWork(waiting: Map<string, boolean>) {
+	const entities = [...waiting.keys()].map((key) => key.split(":")[0]);
+	const parts = Object.entries(WAITING_WORK_NAMES)
+		.map(([entity, [one, many]]) => {
+			const count = entities.filter((name) => name === entity).length;
+			return count ? `${count} ${count === 1 ? one : many}` : "";
+		})
+		.filter(Boolean);
+	const list =
+		parts.length > 1
+			? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`
+			: parts[0];
+	const exhausted = [...waiting.values()].filter(Boolean).length;
+	const sentences = [
+		`${list} on this till ${waiting.size === 1 ? "has" : "have"} not reached the server yet. Nothing was deleted.`,
+	];
+	if (exhausted < waiting.size) {
+		sentences.push(
+			'Connect to the internet and choose "Sync Offline Sales" in the menu, then try again.',
+		);
+		if (entities.includes("payment")) {
+			sentences.push("Open the Payments page to send waiting payments.");
+		}
+	}
+	if (exhausted) {
+		sentences.push(
+			waiting.size === 1
+				? "It is no longer sent automatically. Ask your manager or support to recover it first."
+				: `${exhausted} of them ${exhausted === 1 ? "is" : "are"} no longer sent automatically. Ask your manager or support to recover ${exhausted === 1 ? "it" : "them"} first.`,
+		);
+	}
+	return sentences.join(" ");
+}
+
+/** Every function that deletes the POS database or its journals must call this first. */
+export async function assertOfflineDataCanBeCleared() {
+	let waiting: Map<string, boolean>;
+	try {
+		waiting = await readWaitingOfflineWork();
+	} catch (error) {
+		console.error("Failed to read waiting offline work", error);
 		throw new Error(
-			"Cache was kept because unsynced transactions exist. Reconcile transactions and review/export recovery data before clearing.",
+			"The till could not check whether sales are still waiting. Nothing was deleted. Reload the page and try again, or ask support.",
 		);
+	}
+	if (waiting.size) throw new Error(describeWaitingOfflineWork(waiting));
 }
 
 export async function clearAllCache() {
