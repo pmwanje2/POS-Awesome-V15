@@ -1,4 +1,5 @@
 import { ref } from "vue";
+import { showRefusedSales } from "../../utils/refusedSales";
 
 type CacheUsage = {
 	percentage?: number;
@@ -92,20 +93,13 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 
 		const result = await options.syncOfflineInvoices?.();
 		const cashMovementResult = await options.syncOfflineCashMovements?.();
-		if (result && (result.synced || result.drafted)) {
-			if (result.synced) {
-				options.toastStore?.show?.({
-					title: `${result.synced} offline invoice${result.synced > 1 ? "s" : ""} synced`,
-					color: "success",
-				});
-			}
-			if (result.drafted) {
-				options.toastStore?.show?.({
-					title: `${result.drafted} offline invoice${result.drafted > 1 ? "s" : ""} saved as draft`,
-					color: "warning",
-				});
-			}
+		if (result?.synced) {
+			options.toastStore?.show?.({
+				title: `${result.synced} offline invoice${result.synced > 1 ? "s" : ""} synced`,
+				color: "success",
+			});
 		}
+		showRefusedSales(options.toastStore, result?.refused);
 		if (cashMovementResult?.synced) {
 			options.toastStore?.show?.({
 				title: `${cashMovementResult.synced} offline cash movement${cashMovementResult.synced > 1 ? "s" : ""} synced`,

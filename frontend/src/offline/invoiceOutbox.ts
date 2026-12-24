@@ -6,6 +6,7 @@ import {
 	safeBulkPut,
 	startupInitPromise,
 } from "./db";
+import { isDeliveryProblem } from "./serverErrors";
 import { markWriteQueueEntrySyncedByIdempotencyKey } from "./writeQueue";
 
 type AnyRecord = Record<string, any>;
@@ -256,6 +257,14 @@ function markOutboxFailed(
 	row: InvoiceOutboxEntry,
 	error: unknown,
 ): InvoiceOutboxEntry {
+	if (isDeliveryProblem(error)) {
+		return {
+			...row,
+			status: "pending",
+			updated_at: nowIso(),
+			last_error: toErrorMessage(error),
+		};
+	}
 	const retryCount = Number(row.retry_count || 0) + 1;
 	const status: InvoiceOutboxStatus =
 		retryCount >= MAX_RETRY_COUNT ? "dead_letter" : "retrying";

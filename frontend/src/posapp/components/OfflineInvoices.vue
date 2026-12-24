@@ -133,6 +133,16 @@
 									</div>
 								</template>
 
+								<template #item.status="{ item }">
+									<div class="font-weight-medium">{{ statusLabel(item) }}</div>
+									<div v-if="item.server_draft" class="text-caption">
+										{{ item.server_draft }}
+									</div>
+									<div v-if="item.last_error" class="text-caption text-error">
+										{{ item.last_error }}
+									</div>
+								</template>
+
 								<template #item.actions="{ index }">
 									<v-btn
 										v-if="posProfile.posa_allow_delete_offline_invoice"
@@ -214,6 +224,10 @@ const props = defineProps({
 		type: Number,
 		default: 0,
 	},
+	syncTotals: {
+		type: Object,
+		default: () => ({}),
+	},
 });
 
 const emit = defineEmits(["update:modelValue", "deleted", "sync-all"]);
@@ -228,25 +242,31 @@ const headers = [
 		title: __("Customer"),
 		value: "customer",
 		align: "start",
-		width: "35%",
+		width: "25%",
 	},
 	{
 		title: __("Date"),
 		value: "posting_date",
 		align: "center",
-		width: "20%",
+		width: "15%",
 	},
 	{
 		title: __("Amount"),
 		value: "grand_total",
 		align: "end",
-		width: "25%",
+		width: "20%",
+	},
+	{
+		title: __("Status"),
+		value: "status",
+		align: "start",
+		width: "30%",
 	},
 	{
 		title: __("Actions"),
 		value: "actions",
 		align: "center",
-		width: "20%",
+		width: "10%",
 		sortable: false,
 	},
 ];
@@ -265,8 +285,9 @@ watch(dialog, (val) => {
 	emit("update:modelValue", val);
 });
 
+// A refused sale changes its status, but not the number of waiting sales.
 watch(
-	() => props.pendingCount,
+	() => [props.pendingCount, props.syncTotals],
 	() => {
 		if (dialog.value) {
 			loadInvoices();
@@ -298,6 +319,12 @@ function formatCurrency(value, precision) {
 
 function currencySymbol(currency) {
 	return get_currency_symbol?.(currency);
+}
+
+function statusLabel(entry) {
+	if (entry.server_draft) return __("Saved, not completed");
+	if (entry.status === "dead_letter") return __("No longer sent automatically");
+	return entry.last_error ? __("Not sent yet") : __("Waiting");
 }
 
 function loadInvoices() {

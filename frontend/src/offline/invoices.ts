@@ -8,6 +8,7 @@ import {
 	syncInvoiceOutboxResource,
 	shouldWriteInvoiceOutbox,
 } from "./invoiceOutbox";
+import { getServerReason, isDeliveryProblem } from "./serverErrors";
 import { updateLocalStock } from "./stock";
 import {
 	claimRetryableQueueEntries,
@@ -24,6 +25,17 @@ import {
 type AnyRecord = Record<string, any>;
 
 const INVOICE_ENTITY: OfflineEntityType = "invoice";
+
+export type RefusedSale = {
+	requestId: string;
+	customer: string;
+	amount: string;
+	reason: string;
+	/** Name of the unsubmitted document on the server, if it took one. */
+	draft: string;
+	/** All automatic attempts are used up. */
+	exhausted: boolean;
+};
 
 const asBoolean = (value: any): boolean => {
 	return (
@@ -268,7 +280,45 @@ export function getLastSyncTotals() {
 	return memory.pos_last_sync_totals || { pending: 0, synced: 0, drafted: 0 };
 }
 
-export async function syncOfflineInvoices() {
+async function saveSaleAsDraft(invoice: AnyRecord): Promise<string> {
+	try {
+		const response = await frappe.call({
+			method: "posawesome.posawesome.api.invoices.update_invoice",
+			args: { data: invoice },
+		});
+		return response?.message?.name || "";
+	} catch (error) {
+		console.error("Failed to save invoice as draft", error);
+		return "";
+	}
+}
+
+function describeRefusedSale(
+	{ queue_id, payload: { invoice } }: AnyRecord,
+	error: unknown,
+	draft: string,
+): RefusedSale {
+	return {
+		requestId: invoice.posa_client_request_id,
+		customer: invoice.customer_name || invoice.customer,
+		amount: `${invoice.currency || ""} ${Number(invoice.grand_total || 0).toLocaleString()}`.trim(),
+		reason: getServerReason(error),
+		draft,
+		exhausted: getOfflineInvoices().some(
+			(entry: AnyRecord) =>
+				entry.queue_id === queue_id && entry.status === "dead_letter",
+		),
+	};
+}
+
+export type InvoiceSyncResult = {
+	pending: number;
+	synced: number;
+	drafted: number;
+	refused?: RefusedSale[];
+};
+
+export async function syncOfflineInvoices(): Promise<InvoiceSyncResult> {
 	if (getInvoiceOutboxMode() === "coordinator") {
 		const result = await syncInvoiceOutboxResource(
 			async (method, args = {}) => {
@@ -321,6 +371,7 @@ export async function syncOfflineInvoices() {
 
 		let synced = 0;
 		let drafted = 0;
+		const refused: RefusedSale[] = [];
 
 		for (const entry of claimedEntries) {
 			const queuedInvoice = entry.payload;
@@ -339,32 +390,25 @@ export async function syncOfflineInvoices() {
 					entry.last_attempt_at,
 				);
 			} catch (error) {
-				console.error(
-					"Failed to submit invoice, saving as draft",
+				console.error("Failed to submit invoice", error);
+				const isRefused = !isDeliveryProblem(error);
+				// Only a submitted sale is done. The draft is a safe copy on the
+				// server, and the next attempt submits that same document.
+				const draft =
+					entry.server_draft ||
+					(isRefused
+						? await saveSaleAsDraft(queuedInvoice.invoice)
+						: "");
+				await markWriteQueueEntryFailed(
+					INVOICE_ENTITY,
+					Number(entry.queue_id),
 					error,
+					entry.last_attempt_at,
+					draft,
 				);
-				try {
-					await frappe.call({
-						method: "posawesome.posawesome.api.invoices.update_invoice",
-						args: { data: queuedInvoice.invoice },
-					});
-					drafted += 1;
-					await markWriteQueueEntrySynced(
-						INVOICE_ENTITY,
-						Number(entry.queue_id),
-						entry.last_attempt_at,
-					);
-				} catch (draftError) {
-					console.error(
-						"Failed to save invoice as draft",
-						draftError,
-					);
-					await markWriteQueueEntryFailed(
-						INVOICE_ENTITY,
-						Number(entry.queue_id),
-						draftError,
-						entry.last_attempt_at,
-					);
+				if (isRefused) {
+					if (draft) drafted += 1;
+					refused.push(describeRefusedSale(entry, error, draft));
 				}
 			}
 		}
@@ -389,7 +433,7 @@ export async function syncOfflineInvoices() {
 			setLastSyncTotals({ pending: 0, synced: 0, drafted: 0 });
 		}
 
-		return totals;
+		return { ...totals, refused };
 	} finally {
 		invoiceSyncInProgress = false;
 	}

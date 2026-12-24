@@ -130,6 +130,7 @@
 			v-model="showOfflineInvoices"
 			:pos-profile="posProfile"
 			:pending-count="pendingInvoices"
+			:sync-totals="syncTotals"
 			@deleted="updateAfterDelete"
 			@sync-all="syncPendingInvoices"
 		/>

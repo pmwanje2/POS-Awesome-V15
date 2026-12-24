@@ -136,6 +136,11 @@ Rules:
   customers, or cash movements in it are unconfirmed. "Clear Cache" keeps them
   and clears the rest. Every function that deletes the database must call
   `assertOfflineDataCanBeCleared` first.
+- A waiting sale leaves the list only when the server has submitted it. If the
+  server refuses it, the cashier is told which sale and why, and a draft on the
+  server does not complete it.
+- An attempt fails a queued entry only when the server refused that entry. A
+  locked till or a missing answer does not count.
 
 ---
 

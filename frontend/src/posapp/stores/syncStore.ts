@@ -9,7 +9,7 @@
  * **`syncPendingInvoices()`**
  * Reads the pending count, shows a warning toast if any are queued, and then
  * calls `syncOfflineInvoices()`. The sync is skipped entirely when `isOffline()`
- * returns true. On completion it shows success/draft toasts and refreshes the
+ * returns true. On completion it names synced and refused sales and refreshes the
  * count. Errors are caught and logged; the count is always updated in `finally`.
  *
  * **Options API style**
@@ -24,7 +24,9 @@ import {
 	syncOfflineInvoices,
 	isOffline,
 } from "../../offline/index";
+import type { InvoiceSyncResult } from "../../offline/invoices";
 import { useSyncCoordinator } from "../../offline/sync/useSyncCoordinator";
+import { showRefusedSales } from "../utils/refusedSales";
 import { useToastStore } from "./toastStore.js";
 
 export const useSyncStore = defineStore("sync", {
@@ -64,7 +66,7 @@ export const useSyncStore = defineStore("sync", {
 			}
 
 			try {
-				const result =
+				const result: InvoiceSyncResult =
 					getInvoiceOutboxMode() === "coordinator"
 						? await useSyncCoordinator()
 								.runTrigger("user_action")
@@ -75,20 +77,13 @@ export const useSyncStore = defineStore("sync", {
 									drafted: 0,
 								}))
 						: await syncOfflineInvoices();
-				if (result && (result.synced || result.drafted)) {
-					if (result.synced) {
-						toastStore.show({
-							title: `${result.synced} offline invoice${result.synced > 1 ? "s" : ""} synced`,
-							color: "success",
-						});
-					}
-					if (result.drafted) {
-						toastStore.show({
-							title: `${result.drafted} offline invoice${result.drafted > 1 ? "s" : ""} saved as draft`,
-							color: "warning",
-						});
-					}
+				if (result?.synced) {
+					toastStore.show({
+						title: `${result.synced} offline invoice${result.synced > 1 ? "s" : ""} synced`,
+						color: "success",
+					});
 				}
+				showRefusedSales(toastStore, result?.refused);
 			} catch (error) {
 				console.error("Sync failed", error);
 			} finally {

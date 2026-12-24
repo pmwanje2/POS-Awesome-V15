@@ -3,6 +3,7 @@ import {
 	ensureOfflineInvoiceRequest,
 	ensurePaymentClientRequestId,
 } from "./idempotency";
+import { getServerReason, isDeliveryProblem } from "./serverErrors";
 
 type AnyRecord = Record<string, any>;
 
@@ -31,6 +32,8 @@ export interface OfflineQueueEntry {
 	status: OfflineQueueStatus;
 	idempotency_key: string;
 	last_error: string | null;
+	/** Name of the unsubmitted document the server keeps for a refused sale. */
+	server_draft?: string;
 }
 
 const WRITE_QUEUE_TABLE = "write_queue";
@@ -275,6 +278,7 @@ function toPublicSnapshot(entry: OfflineQueueEntry) {
 		status: entry.status,
 		idempotency_key: entry.idempotency_key,
 		last_error: entry.last_error,
+		server_draft: entry.server_draft,
 	};
 }
 
@@ -586,6 +590,7 @@ export async function markWriteQueueEntryFailed(
 	queueId: number,
 	error: unknown,
 	expectedLastAttemptAt: string | null | undefined,
+	serverDraft = "",
 ) {
 	await ensureOfflineQueueReady();
 
@@ -594,17 +599,24 @@ export async function markWriteQueueEntryFailed(
 		queueId,
 		expectedLastAttemptAt,
 		(current) => {
-			const nextRetryCount = Number(current.retry_count || 0) + 1;
-			const nextStatus: OfflineQueueStatus =
-				nextRetryCount >= MAX_RETRY_COUNT ? "dead_letter" : "failed";
-
-			return {
+			const attempted: OfflineQueueEntry = {
 				...current,
-				status: nextStatus,
-				retry_count: nextRetryCount,
 				last_attempt_at: nowIso(),
 				next_attempt_at: null,
-				last_error: toErrorMessage(error),
+				last_error: getServerReason(error) || toErrorMessage(error),
+			};
+			if (isDeliveryProblem(error)) {
+				return { ...attempted, status: "pending" };
+			}
+
+			const nextRetryCount = Number(current.retry_count || 0) + 1;
+			// The server can still complete a sale it keeps as a draft.
+			const exhausted = nextRetryCount >= MAX_RETRY_COUNT && !serverDraft;
+			return {
+				...attempted,
+				status: exhausted ? "dead_letter" : "failed",
+				retry_count: nextRetryCount,
+				...(serverDraft ? { server_draft: serverDraft } : {}),
 			};
 		},
 	);

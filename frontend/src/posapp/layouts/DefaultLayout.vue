@@ -98,6 +98,7 @@ import {
 	setSourceProgress,
 } from "../utils/loading.js";
 import { useCustomersStore } from "../stores/customersStore.js";
+import { useEmployeeStore } from "../stores/employeeStore";
 import { useSyncStore } from "../stores/syncStore.js";
 import { useToastStore } from "../stores/toastStore.js";
 import { useUIStore } from "../stores/uiStore.js";
@@ -221,6 +222,7 @@ const getScopeState =
 	typeof loadingApi?.getScopeState === "function" ? loadingApi.getScopeState : createFallbackLoadingScope;
 const { get_closing_data } = usePosShift();
 const syncStore = useSyncStore();
+const employeeStore = useEmployeeStore();
 const customersStore = useCustomersStore();
 const itemsStore = useItemsStore();
 const offlineSyncStore = useOfflineSyncStore();
@@ -890,6 +892,14 @@ watch(
 		evaluateBootstrapSnapshot({ allowPrompt: false });
 	},
 	{ immediate: true },
+);
+
+watch(
+	() => employeeStore.isLocked,
+	(isLocked) => {
+		// The server refuses sales while the till is locked.
+		if (!isLocked) void handleSyncInvoices();
+	},
 );
 
 watch(
