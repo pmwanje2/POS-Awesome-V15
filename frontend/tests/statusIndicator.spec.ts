@@ -2,7 +2,7 @@
 
 import { defineComponent, h, ref } from "vue";
 import { mount } from "@vue/test-utils";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import StatusIndicator from "../src/posapp/components/navbar/StatusIndicator.vue";
 
@@ -126,5 +126,106 @@ describe("StatusIndicator", () => {
 		expect(wrapper.get("button").attributes("aria-label")).toContain(
 			warningMessage,
 		);
+	});
+
+	describe("waiting sales", () => {
+		function mountIndicator(props: Record<string, unknown>) {
+			return mount(StatusIndicator, {
+				props,
+				global: {
+					components: {
+						VBtn: VBtnStub,
+						VIcon: VIconStub,
+						VTooltip: VTooltipStub,
+					},
+				},
+			});
+		}
+
+		beforeEach(() => {
+			vi.stubGlobal("__", (text: string, args: unknown[] = []) =>
+				text.replace(/\{(\d+)\}/g, (_match, index) =>
+					String(args[Number(index)]),
+				),
+			);
+		});
+
+		afterEach(() => {
+			vi.unstubAllGlobals();
+		});
+
+		it.each([
+			[0, "No sales waiting"],
+			[1, "1 sale waiting"],
+			[3, "3 sales waiting"],
+		])(
+			"shows that offline was chosen and that %i sales wait",
+			(pendingInvoices, waitingText) => {
+				const wrapper = mountIndicator({
+					networkOnline: false,
+					serverOnline: false,
+					manualOffline: true,
+					pendingInvoices,
+				});
+
+				const visible = wrapper.get(".status-info-always-visible").text();
+				expect(visible).toContain("Offline by choice");
+				expect(visible).toContain(waitingText);
+				const label = wrapper.get("button").attributes("aria-label");
+				expect(label).toContain(waitingText);
+				expect(label).toContain("Go Online");
+				expect(label).not.toContain("No Internet Connection");
+			},
+		);
+
+		it.each([
+			["the server does not answer", true, false, false],
+			["there is no network", false, false, false],
+			["the connection is being checked", true, false, true],
+			["the till is online but has not sent them yet", true, true, false],
+		])(
+			"warns that sales are stored only on this till while %s",
+			(_case, networkOnline, serverOnline, serverConnecting) => {
+				const wrapper = mountIndicator({
+					networkOnline,
+					serverOnline,
+					serverConnecting,
+					pendingInvoices: 3,
+				});
+
+				const warning = wrapper.get('[data-test="status-waiting-sales"]');
+				expect(warning.text()).toBe(
+					"3 sales waiting, stored only on this till",
+				);
+				expect(wrapper.get("button").attributes("aria-label")).toContain(
+					"3 sales waiting, stored only on this till",
+				);
+			},
+		);
+
+		it("says what is wrong instead of only Limited", () => {
+			const wrapper = mountIndicator({
+				networkOnline: true,
+				serverOnline: false,
+				pendingInvoices: 1,
+			});
+
+			const visible = wrapper.get(".status-info-always-visible").text();
+			expect(visible).toContain("Server not reachable");
+			expect(visible).not.toContain("Limited");
+			expect(visible).toContain("1 sale waiting, stored only on this till");
+		});
+
+		it("shows no warning when no sale waits", () => {
+			const wrapper = mountIndicator({
+				networkOnline: true,
+				serverOnline: true,
+				pendingInvoices: 0,
+			});
+
+			expect(wrapper.find('[data-test="status-waiting-sales"]').exists()).toBe(
+				false,
+			);
+		});
 	});
 });

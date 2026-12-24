@@ -23,6 +23,7 @@ vi.mock("../src/utils/clearAllCaches", () => ({
 }));
 
 import Navbar from "../src/posapp/components/Navbar.vue";
+import StatusIndicator from "../src/posapp/components/navbar/StatusIndicator.vue";
 import { useEmployeeStore } from "../src/posapp/stores/employeeStore";
 import { clearAllCaches } from "../src/utils/clearAllCaches";
 
@@ -282,6 +283,28 @@ describe("Navbar supervisor access", () => {
 		);
 		expect(shownTitles).toContain("Failed to clear cache");
 		expect(shownTitles).not.toContain("Cache cleared successfully");
+	});
+
+	it("tells the status indicator that offline was chosen and how many sales wait", () => {
+		const wrapper = shallowMount(Navbar, {
+			props: {
+				posProfile: { name: "Main POS" },
+				manualOffline: true,
+				pendingInvoices: 4,
+			},
+			global: {
+				mocks: {
+					__: (value: string) => value,
+					$theme: { isDark: { value: false } },
+				},
+			},
+		});
+
+		const indicator = wrapper.getComponent(StatusIndicator);
+		expect(indicator.props()).toMatchObject({
+			manualOffline: true,
+			pendingInvoices: 4,
+		});
 	});
 
 	it("fails closed and marks the server lock pending when lock persistence fails", async () => {
