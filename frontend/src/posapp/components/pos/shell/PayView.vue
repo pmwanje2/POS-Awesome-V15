@@ -238,6 +238,7 @@ import {
 
 import { useRtl } from "../../../composables/core/useRtl";
 import { useCustomersStore } from "../../../stores/customersStore.js";
+import { useEmployeeStore } from "../../../stores/employeeStore";
 import { useUIStore } from "../../../stores/uiStore.js";
 import { useToastStore } from "../../../stores/toastStore.js";
 import { getValidCachedOpeningForCurrentUser } from "../../../utils/openingCache";
@@ -294,6 +295,7 @@ export default {
 	setup() {
 		const { proxy } = getCurrentInstance();
 		const customersStore = useCustomersStore();
+		const employeeStore = useEmployeeStore();
 		const uiStore = useUIStore();
 		const toastStore = useToastStore();
 		const { rtlStyles, rtlClasses } = useRtl();
@@ -1006,6 +1008,8 @@ export default {
 		};
 
 		const syncPendingPayments = async () => {
+			// The server refuses them until somebody enters the PIN.
+			if (employeeStore.isLocked) return;
 			const pending = getPendingOfflinePaymentCount();
 			if (pending) {
 				proxy?.eventBus?.emit("show_message", {
@@ -1192,6 +1196,13 @@ export default {
 				proxy.eventBus.off("payment-submitted");
 			}
 		});
+
+		watch(
+			() => employeeStore.isLocked,
+			(isLocked) => {
+				if (!isLocked) void syncPendingPayments();
+			},
+		);
 
 		watch(
 			selectedCustomer,
