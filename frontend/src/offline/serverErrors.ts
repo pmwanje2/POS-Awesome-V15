@@ -55,7 +55,7 @@ export function hasNoAnswer(error: any): boolean {
 	return error?.status < 400 || NO_APPLICATION.includes(error?.status);
 }
 
-function hasServerTrouble(error: any): boolean {
+export function hasServerTrouble(error: any): boolean {
 	return (
 		!NO_APPLICATION.includes(error?.status) &&
 		([408, 429].includes(error?.status) || error?.status >= 500)

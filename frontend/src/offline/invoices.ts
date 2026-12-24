@@ -25,6 +25,7 @@ import {
 	markWriteQueueEntryEntered,
 	markWriteQueueEntryFailed,
 	markWriteQueueEntrySynced,
+	markWriteQueueEntrySyncedByIdempotencyKey,
 	retryWriteQueueEntry,
 	stopsTheSync,
 	type OfflineEntityType,
@@ -322,6 +323,14 @@ export function setLastSyncTotals(totals: {
 
 export function getLastSyncTotals() {
 	return memory.pos_last_sync_totals || { pending: 0, synced: 0, drafted: 0 };
+}
+
+/** The server took a sale from the screen. Nobody has to decide about its copy any more. */
+export async function markOfflineInvoiceSubmitted(clientRequestId: string) {
+	await markWriteQueueEntrySyncedByIdempotencyKey(
+		INVOICE_ENTITY,
+		`invoice:${clientRequestId}`,
+	);
 }
 
 async function saveSaleAsDraft(invoice: AnyRecord): Promise<string> {

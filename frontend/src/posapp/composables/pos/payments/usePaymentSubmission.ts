@@ -6,11 +6,15 @@ import {
 	saveOfflineInvoice,
 	isOffline,
 	keepUnansweredInvoice,
+	markOfflineInvoiceSubmitted,
 	persistInvoiceIntentJournal,
 	removeInvoiceOutboxEntry,
 	updateLocalStock,
 } from "../../../../offline/index";
-import { hasNoAnswer } from "../../../../offline/serverErrors";
+import {
+	hasNoAnswer,
+	hasServerTrouble,
+} from "../../../../offline/serverErrors";
 import {
 	ensureInvoiceClientRequestId,
 	ensureInvoiceSubmissionIdentity,
@@ -263,6 +267,14 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 			hasNoAnswer({ status })
 		);
 	};
+
+	/** The answer was an error, but the server may have the sale all the same. */
+	const mayBeOnServer = (exc: any): boolean =>
+		hasServerTrouble(
+			isApiEnvelopeError(exc) && !exc.envelope.ok
+				? exc.envelope.error
+				: exc,
+		);
 
 	const TERMINAL_UNLOCK_CANCELLED = Symbol("terminal-unlock-cancelled");
 	const submitAfterTerminalUnlock = async (
@@ -1364,6 +1376,15 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 			}
 
 			// Success
+			if (intent) {
+				void markOfflineInvoiceSubmitted(
+					submissionDoc.posa_client_request_id,
+				)
+					.then(() => stores?.syncStore?.updatePendingCount?.())
+					.catch((error) => {
+						console.warn("A submitted sale still waits", error);
+					});
+			}
 			if (
 				print &&
 				onPrint &&
@@ -1554,7 +1575,9 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 					),
 				});
 			}
-			await forgetIntent();
+			// The sync asks the server about the copy later. Until then the cashier can
+			// send the same sale again.
+			if (!mayBeOnServer(exc)) await forgetIntent();
 
 			if (errorCode === "TIMESTAMP_MISMATCH") {
 				const submittedStatus = await fetchSubmittedDocstatus(doc);

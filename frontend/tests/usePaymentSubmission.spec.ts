@@ -8,6 +8,7 @@ vi.mock("../src/offline/index", () => ({
 	enqueueInvoiceOutboxEntry: vi.fn(async () => ({})),
 	isOffline: vi.fn(() => false),
 	keepUnansweredInvoice: vi.fn(async () => ({})),
+	markOfflineInvoiceSubmitted: vi.fn(async () => {}),
 	persistInvoiceIntentJournal: vi.fn(() => "test-request-id"),
 	removeInvoiceOutboxEntry: vi.fn(async () => 1),
 	saveOfflineInvoice: vi.fn(),
