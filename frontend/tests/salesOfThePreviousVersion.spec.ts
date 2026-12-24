@@ -120,6 +120,13 @@ describe("a sale that the previous version left waiting", () => {
 		["after one failed try", failedTries(1)],
 		["after four failed tries", failedTries(4)],
 		[
+			"after a try at a locked till that left only a text",
+			failedTries(
+				1,
+				"This POS terminal is locked. Verify a cashier PIN to continue.",
+			),
+		],
+		[
 			"when the update interrupted its sync",
 			{ status: "syncing", last_attempt_at: minutesAgo(10) },
 		],
@@ -159,6 +166,11 @@ describe("a sale that the previous version left waiting", () => {
 		[
 			"one refusal",
 			failedTries(1, REFUSED_ERROR),
+			"The batch has expired.",
+		],
+		[
+			"one refusal that left only a text",
+			failedTries(1, "The batch has expired."),
 			"The batch has expired.",
 		],
 		[
