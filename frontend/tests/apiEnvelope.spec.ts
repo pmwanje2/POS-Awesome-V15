@@ -110,4 +110,73 @@ describe("api envelope handling", () => {
 			},
 		});
 	});
+
+	describe("with the callbacks of the real frappe.call", () => {
+		/** Frappe tells the error callback nothing about a 403, 500, 502 or 504. */
+		const failWith = (request: Record<string, unknown>, detail?: unknown) =>
+			(frappe.call as any).mockImplementation(({ error }: any) => {
+				error(detail);
+				return Promise.reject(request);
+			});
+		const messages = (message: string) =>
+			JSON.stringify([JSON.stringify({ message })]);
+
+		it("recognises a locked till", async () => {
+			failWith({
+				status: 403,
+				statusText: "Forbidden",
+				responseJSON: {
+					_server_messages: messages(
+						"This POS terminal is locked. Verify a cashier PIN to continue.",
+					),
+				},
+			});
+
+			await expect(api.callEnvelope("pos.test")).resolves.toMatchObject({
+				error: { code: "TERMINAL_LOCKED", status: 403 },
+			});
+		});
+
+		it("gives the reason of a refusal", async () => {
+			const answer = {
+				exc_type: "ValidationError",
+				_server_messages: messages("The batch has expired."),
+			};
+			failWith(
+				{
+					status: 417,
+					statusText: "EXPECTATION FAILED",
+					responseJSON: answer,
+				},
+				answer,
+			);
+
+			await expect(api.callEnvelope("pos.test")).resolves.toMatchObject({
+				error: {
+					code: "BUSINESS_RULE",
+					message: "The batch has expired.",
+					status: 417,
+					retryable: false,
+				},
+			});
+		});
+
+		it.each([500, 502, 504])("keeps the status %i", async (status) => {
+			failWith({ status, statusText: "error" });
+
+			await expect(api.callEnvelope("pos.test")).resolves.toMatchObject({
+				error: { code: "HTTP_ERROR", status, retryable: true },
+			});
+		});
+
+		it("does not wait for the time limit when no callback comes", async () => {
+			(frappe.call as any).mockImplementation(() =>
+				Promise.reject({ status: 403, statusText: "Forbidden" }),
+			);
+
+			await expect(api.callEnvelope("pos.test")).resolves.toMatchObject({
+				error: { code: "HTTP_ERROR", status: 403 },
+			});
+		});
+	});
 });
