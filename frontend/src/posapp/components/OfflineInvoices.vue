@@ -84,7 +84,59 @@
 
 						<!-- Enhanced Invoices Table -->
 						<div v-else class="table-container">
-							<div class="table-header mb-4">
+							<div v-if="stuckSales.length" class="stuck-sales mb-6">
+								<h4 class="text-h6 text-error mb-1">
+									{{ __("No longer sent automatically") }}
+								</h4>
+								<p class="text-body-2 mb-3">
+									{{
+										__(
+											'The server refused these sales five times. Solve the cause, then choose "Try again".',
+										)
+									}}
+								</p>
+								<div
+									v-for="sale in stuckSales"
+									:key="sale.queue_id"
+									class="stuck-sale"
+									data-test="stuck-sale"
+								>
+									<div class="stuck-sale__text">
+										<div class="font-weight-medium">
+											{{ sale.invoice.customer_name || sale.invoice.customer }},
+											{{ sale.invoice.posting_date }},
+											{{ currencySymbol(sale.invoice.currency) }}
+											{{
+												formatCurrency(
+													sale.invoice.grand_total || sale.invoice.rounded_total,
+												)
+											}}
+										</div>
+										<div class="text-error">{{ sale.last_error }}</div>
+									</div>
+									<v-btn
+										color="primary"
+										prepend-icon="mdi-refresh"
+										data-test="try-again"
+										:disabled="retrying"
+										@click="tryAgain(sale)"
+									>
+										{{ __("Try again") }}
+									</v-btn>
+									<v-btn
+										v-if="posProfile.posa_allow_delete_offline_invoice"
+										icon="mdi-delete-outline"
+										color="error"
+										size="small"
+										variant="text"
+										class="delete-btn"
+										:aria-label="__('Delete offline invoice')"
+										@click="removeInvoice(sale)"
+									/>
+								</div>
+							</div>
+
+							<div v-if="waitingSales.length" class="table-header mb-4">
 								<h4 class="text-h6 text-grey-darken-2 mb-1">{{ __("Pending Invoices") }}</h4>
 								<p class="text-body-2 text-grey">
 									{{ __("These invoices will be synced when connection is restored") }}
@@ -92,8 +144,9 @@
 							</div>
 
 							<v-data-table
+								v-if="waitingSales.length"
 								:headers="headers"
-								:items="invoices"
+								:items="waitingSales"
 								class="elevation-0 rounded-lg white-table"
 								:items-per-page="15"
 								:items-per-page-options="[15, 25, 50]"
@@ -143,14 +196,14 @@
 									</div>
 								</template>
 
-								<template #item.actions="{ index }">
+								<template #item.actions="{ item }">
 									<v-btn
 										v-if="posProfile.posa_allow_delete_offline_invoice"
 										icon
 										color="error"
 										size="small"
 										variant="text"
-										@click="removeInvoice(index)"
+										@click="removeInvoice(item)"
 										class="delete-btn"
 										:aria-label="__('Delete offline invoice')"
 									>
@@ -206,9 +259,14 @@
 </template>
 
 <script setup>
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { formatUtils } from "../format";
-import { getOfflineInvoices, deleteOfflineInvoice, getPendingOfflineInvoiceCount } from "../../offline/index";
+import {
+	getOfflineInvoices,
+	deleteOfflineInvoice,
+	getPendingOfflineInvoiceCount,
+	retryOfflineInvoice,
+} from "../../offline/index";
 
 defineOptions({
 	name: "OfflineInvoicesDialog",
@@ -237,6 +295,9 @@ const currency_precision = ref(2);
 
 const dialog = ref(props.modelValue);
 const invoices = ref([]);
+const retrying = ref(false);
+const stuckSales = computed(() => invoices.value.filter((entry) => entry.status === "dead_letter"));
+const waitingSales = computed(() => invoices.value.filter((entry) => entry.status !== "dead_letter"));
 const headers = [
 	{
 		title: __("Customer"),
@@ -323,7 +384,6 @@ function currencySymbol(currency) {
 
 function statusLabel(entry) {
 	if (entry.server_draft) return __("Saved, not completed");
-	if (entry.status === "dead_letter") return __("No longer sent automatically");
 	return entry.last_error ? __("Not sent yet") : __("Waiting");
 }
 
@@ -331,11 +391,22 @@ function loadInvoices() {
 	invoices.value = getOfflineInvoices();
 }
 
-async function removeInvoice(index) {
+async function tryAgain(sale) {
+	retrying.value = true;
+	try {
+		await retryOfflineInvoice(sale.queue_id);
+		loadInvoices();
+		emit("sync-all");
+	} finally {
+		retrying.value = false;
+	}
+}
+
+async function removeInvoice(sale) {
 	if (!props.posProfile.posa_allow_delete_offline_invoice) {
 		return;
 	}
-	await deleteOfflineInvoice(index);
+	await deleteOfflineInvoice(sale.queue_id);
 	loadInvoices();
 	emit("deleted", getPendingOfflineInvoiceCount());
 }
@@ -593,6 +664,23 @@ async function removeInvoice(index) {
 
 .table-container {
 	background: var(--pos-card-bg);
+}
+
+.stuck-sale {
+	display: flex;
+	align-items: center;
+	gap: 16px;
+	padding: 12px 16px;
+	margin-bottom: 8px;
+	border: 1px solid var(--pos-border);
+	border-left: 4px solid #b71c1c;
+	border-radius: var(--border-radius-sm);
+}
+
+.stuck-sale__text {
+	flex: 1;
+	min-width: 0;
+	overflow-wrap: anywhere;
 }
 
 .table-header {

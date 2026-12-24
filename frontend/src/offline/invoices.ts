@@ -1,6 +1,5 @@
 import { isOffline, memory, persist } from "./db";
 import { syncOfflineCustomers } from "./customers";
-import { reduceCacheUsage } from "./cache";
 import { ensureOfflineInvoiceRequest } from "./idempotency";
 import {
 	enqueueInvoiceOutboxEntry,
@@ -13,12 +12,13 @@ import { updateLocalStock } from "./stock";
 import {
 	claimRetryableQueueEntries,
 	clearWriteQueueEntries,
-	deleteWriteQueueEntryByIndex,
+	deleteWriteQueueEntry,
 	enqueueWriteQueueEntry,
 	getQueuedPayloadCount,
 	getQueuedPayloadSnapshots,
 	markWriteQueueEntryFailed,
 	markWriteQueueEntrySynced,
+	retryWriteQueueEntry,
 	type OfflineEntityType,
 } from "./writeQueue";
 
@@ -251,8 +251,19 @@ export async function clearOfflineInvoices() {
 	await clearWriteQueueEntries(INVOICE_ENTITY);
 }
 
-export async function deleteOfflineInvoice(index: number) {
-	await deleteWriteQueueEntryByIndex(INVOICE_ENTITY, index);
+export async function deleteOfflineInvoice(queueId: number) {
+	await deleteWriteQueueEntry(INVOICE_ENTITY, queueId);
+}
+
+export async function retryOfflineInvoice(queueId: number) {
+	await retryWriteQueueEntry(INVOICE_ENTITY, queueId);
+}
+
+/** Sales that used up their attempts and wait for somebody to try again. */
+export function getStuckOfflineInvoiceCount() {
+	return getOfflineInvoices().filter(
+		(entry: AnyRecord) => entry.status === "dead_letter",
+	).length;
 }
 
 export function getPendingOfflineInvoiceCount() {
@@ -318,7 +329,9 @@ export type InvoiceSyncResult = {
 	refused?: RefusedSale[];
 };
 
-export async function syncOfflineInvoices(): Promise<InvoiceSyncResult> {
+export async function syncOfflineInvoices({
+	automatic = false,
+} = {}): Promise<InvoiceSyncResult> {
 	if (getInvoiceOutboxMode() === "coordinator") {
 		const result = await syncInvoiceOutboxResource(
 			async (method, args = {}) => {
@@ -360,7 +373,12 @@ export async function syncOfflineInvoices(): Promise<InvoiceSyncResult> {
 			return { pending: invoices.length, synced: 0, drafted: 0 };
 		}
 
-		const claimedEntries = await claimRetryableQueueEntries(INVOICE_ENTITY);
+		const claimedEntries = await claimRetryableQueueEntries(
+			INVOICE_ENTITY,
+			{
+				automatic,
+			},
+		);
 		if (!claimedEntries.length) {
 			return {
 				pending: getPendingOfflineInvoiceCount(),
@@ -418,14 +436,6 @@ export async function syncOfflineInvoices(): Promise<InvoiceSyncResult> {
 					refused.push(describeRefusedSale(entry, error, draft));
 				}
 			}
-		}
-
-		if (
-			synced > 0 &&
-			drafted === 0 &&
-			getPendingOfflineInvoiceCount() === 0
-		) {
-			reduceCacheUsage();
 		}
 
 		const totals = {

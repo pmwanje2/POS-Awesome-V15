@@ -1573,6 +1573,18 @@ def update_invoice(data):
 
     return_validity_enabled, default_validity_days = _get_return_validity_settings(pos_profile)
 
+    if client_request_id and not data.get("name"):
+        # The till does not know the draft if the answer to its first call was lost.
+        earlier = find_invoice_by_client_request_id(
+            client_request_id,
+            preferred_doctype=doctype,
+            pos_profile=pos_profile,
+            company=company,
+        )
+        if earlier and cint(earlier.docstatus) == 0:
+            doctype = earlier.doctype
+            data.update({"name": earlier.name, "doctype": doctype})
+
     invoice_doc = _get_mutable_invoice_doc(
         data,
         doctype,

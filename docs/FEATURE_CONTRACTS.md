@@ -147,6 +147,12 @@ Rules:
   clock of a till can be wrong. A posting date the cashier chose is kept.
 - An attempt fails a queued entry only when the server refused that entry. A
   locked till or a missing answer does not count.
+- A sync nobody asked for leaves a sale alone that the server refused less than 15
+  minutes ago. After five refusals the sale is listed separately with the reason
+  and a "Try again" button.
+- One request ID is one document. Saving a draft again updates the draft of the
+  same request, even if the till never learned its name.
+- A sync must not empty the stock list or other data that offline sales need.
 
 ---
 

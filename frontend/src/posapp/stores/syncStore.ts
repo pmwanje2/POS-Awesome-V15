@@ -9,7 +9,8 @@
  * **`syncPendingInvoices()`**
  * Reads the pending count, shows a warning toast if any are queued, and then
  * calls `syncOfflineInvoices()`. The sync is skipped entirely when `isOffline()`
- * returns true. On completion it names synced and refused sales and refreshes the
+ * returns true. No cashier asked for this sync, so sales the server refused a short
+ * time ago are left alone. On completion it names synced and refused sales and refreshes the
  * count. Errors are caught and logged; the count is always updated in `finally`.
  *
  * **Options API style**
@@ -77,7 +78,7 @@ export const useSyncStore = defineStore("sync", {
 									synced: 0,
 									drafted: 0,
 								}))
-						: await syncOfflineInvoices();
+						: await syncOfflineInvoices({ automatic: true });
 				if (result?.synced) {
 					toastStore.show({
 						title: `${result.synced} offline invoice${result.synced > 1 ? "s" : ""} synced`,

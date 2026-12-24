@@ -1416,7 +1416,8 @@ function describeWaitingOfflineWork(
 		parts.length > 1
 			? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`
 			: parts[0];
-	const exhausted = [...waiting.values()].filter(Boolean).length;
+	const stuck = [...waiting.keys()].filter((key) => waiting.get(key));
+	const stuckSales = stuck.filter((key) => key.startsWith("invoice:"));
 	const one = waiting.size === 1;
 	const outcome = restWasCleared
 		? `${one ? "It was" : "They were"} kept.`
@@ -1424,7 +1425,7 @@ function describeWaitingOfflineWork(
 	const sentences = [
 		`${list} on this till ${one ? "has" : "have"} not reached the server yet. ${outcome}`,
 	];
-	if (exhausted < waiting.size) {
+	if (stuck.length < waiting.size) {
 		sentences.push(
 			restWasCleared
 				? `Choose "Sync Offline Sales" in the menu to send ${one ? "it" : "them"}.`
@@ -1434,12 +1435,21 @@ function describeWaitingOfflineWork(
 			sentences.push("Open the Payments page to send waiting payments.");
 		}
 	}
-	if (exhausted) {
+	if (stuck.length) {
+		const single = stuck.length === 1;
 		sentences.push(
-			one
-				? "It is no longer sent automatically. Ask your manager or support to recover it."
-				: `${exhausted} of them ${exhausted === 1 ? "is" : "are"} no longer sent automatically. Ask your manager or support to recover ${exhausted === 1 ? "it" : "them"}.`,
+			`${one ? "It" : `${stuck.length} of them`} ${single ? "is" : "are"} no longer sent automatically.`,
 		);
+		if (stuckSales.length) {
+			sentences.push(
+				'Open "Offline Invoices" and choose "Try again" to send a sale again.',
+			);
+		}
+		if (stuckSales.length < stuck.length) {
+			sentences.push(
+				`Ask your manager or support to recover ${stuckSales.length ? "the rest" : single ? "it" : "them"}.`,
+			);
+		}
 	}
 	return sentences.join(" ");
 }

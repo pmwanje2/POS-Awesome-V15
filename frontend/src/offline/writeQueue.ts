@@ -39,6 +39,7 @@ export interface OfflineQueueEntry {
 const WRITE_QUEUE_TABLE = "write_queue";
 const MAX_RETRY_COUNT = 5;
 const SYNCING_LEASE_MS = 5 * 60 * 1000;
+const AUTOMATIC_RETRY_INTERVAL_MS = 15 * 60 * 1000;
 
 const ENTITY_MEMORY_KEYS: Record<OfflineEntityType, string> = {
 	invoice: "offline_invoices",
@@ -125,6 +126,14 @@ function isStaleSyncLease(entry: OfflineQueueEntry) {
 	}
 
 	return Date.now() - lastAttempt >= SYNCING_LEASE_MS;
+}
+
+function wasRefusedRecently(entry: OfflineQueueEntry) {
+	return (
+		entry.status === "failed" &&
+		Date.now() - Date.parse(entry.last_attempt_at || "") <
+			AUTOMATIC_RETRY_INTERVAL_MS
+	);
 }
 
 function toErrorMessage(error: unknown) {
@@ -423,6 +432,28 @@ export async function deleteWriteQueueEntryByIndex(
 	await deleteWriteQueueEntry(entityType, target.queue_id);
 }
 
+/** Gives an entry the server refused five new attempts and keeps the last reason. */
+export async function retryWriteQueueEntry(
+	entityType: OfflineEntityType,
+	queueId: number,
+) {
+	await ensureOfflineQueueReady();
+	const table = db.table(WRITE_QUEUE_TABLE);
+	await db.transaction("rw", table, async () => {
+		const entry = (await table.get(queueId)) as
+			| OfflineQueueEntry
+			| undefined;
+		if (
+			entry?.entity_type !== entityType ||
+			!["failed", "dead_letter"].includes(entry.status)
+		) {
+			return;
+		}
+		await table.put({ ...entry, status: "pending", retry_count: 0 });
+	});
+	await refreshQueueMemory(entityType);
+}
+
 export async function clearWriteQueueEntries(
 	entityType: OfflineEntityType,
 	options: { includeSynced?: boolean } = {},
@@ -444,8 +475,13 @@ export async function clearWriteQueueEntries(
 	await refreshQueueMemory(entityType);
 }
 
+/**
+ * `automatic`: nobody asked for this attempt. Entries the server refused a short
+ * time ago are then left alone, so that they do not use up their attempts.
+ */
 export async function claimRetryableQueueEntries(
 	entityType: OfflineEntityType,
+	{ automatic = false } = {},
 ) {
 	await ensureOfflineQueueReady();
 
@@ -465,6 +501,10 @@ export async function claimRetryableQueueEntries(
 			}
 
 			if (entry.status === "syncing" && !isStaleSyncLease(entry)) {
+				continue;
+			}
+
+			if (automatic && wasRefusedRecently(entry)) {
 				continue;
 			}
 

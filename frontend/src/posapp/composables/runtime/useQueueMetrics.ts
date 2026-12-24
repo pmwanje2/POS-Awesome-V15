@@ -1,5 +1,5 @@
 import { ref } from "vue";
-import { showRefusedSales } from "../../utils/refusedSales";
+import { showRefusedSales, TRY_AGAIN_HINT } from "../../utils/refusedSales";
 
 type CacheUsage = {
 	percentage?: number;
@@ -19,8 +19,9 @@ type SyncStoreLike = {
 type UseQueueMetricsOptions = {
 	getCacheUsageEstimate: () => Promise<CacheUsage>;
 	getPendingOfflineInvoiceCount?: () => number;
+	getStuckOfflineInvoiceCount?: () => number;
 	getPendingOfflineCashMovementCount?: () => number;
-	syncOfflineInvoices?: () => Promise<any>;
+	syncOfflineInvoices?: (options: { automatic: boolean }) => Promise<any>;
 	syncOfflineCashMovements?: () => Promise<any>;
 	isOffline?: () => boolean;
 	isManualOffline?: () => boolean;
@@ -75,7 +76,7 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 		});
 	}
 
-	/** `requested`: the cashier asked for it, so a skipped sync needs an explanation. */
+	/** `requested`: the cashier asked for it, so whatever is not sent needs an explanation. */
 	async function syncQueues({ requested = false } = {}) {
 		const pending = options.getPendingOfflineInvoiceCount?.() || 0;
 		const pendingCashMovements =
@@ -97,7 +98,11 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 			return;
 		}
 
-		const result = await options.syncOfflineInvoices?.();
+		// Sales that get stuck during this sync are named by showRefusedSales.
+		const stuck = options.getStuckOfflineInvoiceCount?.() || 0;
+		const result = await options.syncOfflineInvoices?.({
+			automatic: !requested,
+		});
 		const cashMovementResult = await options.syncOfflineCashMovements?.();
 		if (result?.synced) {
 			options.toastStore?.show?.({
@@ -106,6 +111,14 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 			});
 		}
 		showRefusedSales(options.toastStore, result?.refused);
+		if (requested && stuck) {
+			options.toastStore?.show?.({
+				title: `${stuck} sale${stuck > 1 ? "s are" : " is"} no longer sent automatically`,
+				detail: TRY_AGAIN_HINT,
+				color: "error",
+				timeout: 10000,
+			});
+		}
 		if (cashMovementResult?.synced) {
 			options.toastStore?.show?.({
 				title: `${cashMovementResult.synced} offline cash movement${cashMovementResult.synced > 1 ? "s" : ""} synced`,

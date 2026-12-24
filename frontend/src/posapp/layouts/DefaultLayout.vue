@@ -135,6 +135,7 @@ import {
 	isManualOffline as getIsManualOffline,
 	syncOfflineInvoices,
 	getPendingOfflineInvoiceCount,
+	getStuckOfflineInvoiceCount,
 	getPendingOfflineCashMovementCount,
 	syncOfflineCashMovements,
 	isOffline,
@@ -282,6 +283,7 @@ const manualOffline = ref(false);
 const queueMetrics = useQueueMetrics({
 	getCacheUsageEstimate,
 	getPendingOfflineInvoiceCount,
+	getStuckOfflineInvoiceCount,
 	getPendingOfflineCashMovementCount,
 	syncOfflineInvoices,
 	syncOfflineCashMovements,
