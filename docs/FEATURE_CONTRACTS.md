@@ -131,16 +131,20 @@ Rules:
   itself, with one timer and at least once a minute, unless the cashier chose
   "Go Offline". The pause has a random part, so that many tills do not come back
   in the same second.
-- Only an answer of the application makes a till online. Static files and a
-  working realtime connection do not. An online till asks about once a minute.
+- Only an answer of the application makes a till online: `/api/method/ping` must
+  answer with `pong`. Static files, the page of a network sign-in, an error page and
+  a working realtime connection do not count. The colour of the navbar icon follows
+  the same rule as its text. An online till asks about once a minute.
 - While the till is not online, a red bar across every page must say so, how
   many sales are waiting, and that they have not been sent. It must not hide or
   push away an action.
 - Nothing is sent while the cashier PIN is locked. When only the server knows that
-  the till is locked, the sync stops and asks for the PIN. The till recognises that
-  answer by its type `TerminalLockedError`, not by its text.
-- While the till is online and unlocked, waiting sales are sent about once a minute
-  without a message, for example after a reload in the middle of a sync.
+  the till is locked, the sync stops and asks for the PIN, for sales, customers,
+  payments and cash movements alike. The till recognises that answer by its type
+  `TerminalLockedError`, not by its text.
+- While the till is online and unlocked, waiting sales are sent, and old copies of
+  online sales are looked up, about once a minute without a message, for example after
+  a reload in the middle of a sync.
 - While sales are stored only on the till, the navbar must always show how many
   are waiting. A sync the cashier asked for must never be skipped silently.
 - Nothing may delete the POS database or its journals while sales, payments,
@@ -150,25 +154,34 @@ Rules:
 - A waiting sale leaves the list only when the server has submitted it. If the
   server refuses it, the cashier is told which sale and why, and a draft on the
   server does not complete it.
+- A sale that was cancelled on the server is never entered again by a retry. The
+  server answers with the cancelled invoice, the sale leaves the list, and the
+  cashier is told.
 - An unsent sale has no delete button. The cashier can send it, or say that it is
   entered already where the till cannot know that.
 - The till stores a copy of an online sale before it sends it. An answer of the
   server removes the copy, also a refusal. Without an answer the sale becomes a
-  waiting sale with the same request ID. A copy is never sent by itself. Copies an
-  earlier start left behind are looked up on the server and shown to the cashier.
+  waiting sale with the same request ID. After a server error or too many requests
+  the sale stays on the screen and the copy stays too. A copy is never sent by
+  itself. A copy older than two minutes is looked up on the server and shown to the
+  cashier if the server does not have the sale. A younger one is left alone, because
+  another tab may still be sending the sale.
 - A sale that is sent later is posted at the time it was made. The server limits
   that time to the period between the opening of the shift and now, because the
   clock of a till can be wrong. A posting date the cashier chose is kept.
 - An attempt fails a queued entry only when the server refused that entry. A
   locked till, a missing answer, a server error, too many requests or an expired
-  session does not count. After a server error the till waits five minutes.
+  session does not count, and the sync stops there. The entries behind it stay as
+  they were and go first in the next sync. After a server error the till waits five
+  minutes with that entry. Any other answer, also a bad request, is a refusal.
 - A sync nobody asked for leaves a sale alone that the server refused less than 15
   minutes ago. After five refusals it is never sent by itself again, also when a
   draft exists. It is listed separately with the reason and a "Try again" button.
 - An update must still send the sales the previous version left waiting. A sale that
   version gave up, or one the server had refused, may have been entered by hand
   since. The cashier sees time, amount and items and chooses "Send" or "Already
-  entered". The till never sends such a sale by itself.
+  entered". The till never sends such a sale by itself, also not when it was being
+  sent during the update. A kept error the till cannot read counts as a refusal.
 - One request ID is one document. Saving a draft again updates the draft of the
   same request, even if the till never learned its name.
 - A sync must not empty the stock list or other data that offline sales need.
