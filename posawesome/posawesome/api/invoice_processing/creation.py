@@ -505,6 +505,23 @@ def _ledger_final_replay_response(ledger_doc):
     return _ledger_response(ledger_doc, replayed=True)
 
 
+def _cancelled_sale_message(invoice_name):
+    return _(
+        "This sale was cancelled on the server (invoice {0}) and was not entered again. "
+        "Ask your supervisor before you enter it as a new sale."
+    ).format(invoice_name)
+
+
+def _find_cancelled_invoice(existing_by_request, ledger_doc, doctype, pos_profile, company):
+    """The invoice an earlier attempt of this request made, if somebody cancelled it since."""
+
+    earlier = existing_by_request
+    invoice_name = ledger_doc and ledger_doc.get("invoice_name")
+    if not earlier and invoice_name and frappe.db.exists(doctype, invoice_name):
+        earlier = _get_scoped_invoice_doc(doctype, invoice_name, pos_profile, company, "read")
+    return earlier if earlier and cint(earlier.docstatus) == 2 else None
+
+
 def _wait_for_submission_ledger_result(ledger_doc, timeout_seconds=12, interval_seconds=0.25):
     """Wait for the request currently owning this ledger to publish a replayable result."""
 
@@ -1581,6 +1598,8 @@ def update_invoice(data):
             pos_profile=pos_profile,
             company=company,
         )
+        if earlier and cint(earlier.docstatus) == 2:
+            frappe.throw(_cancelled_sale_message(earlier.name))
         if earlier and cint(earlier.docstatus) == 0:
             doctype = earlier.doctype
             data.update({"name": earlier.name, "doctype": doctype})
@@ -1891,8 +1910,12 @@ def _submit_invoice_once(invoice, data, submit_in_background=False):
         company=company,
         permission_type="read",
     )
+    cancelled_invoice = _find_cancelled_invoice(
+        existing_by_request, ledger_doc, doctype, pos_profile, company
+    )
     final_replay = bool(
-        (ledger_doc and ledger_doc.get("state") in FINAL_LEDGER_STATES)
+        cancelled_invoice
+        or (ledger_doc and ledger_doc.get("state") in FINAL_LEDGER_STATES)
         or (existing_by_request and cint(existing_by_request.docstatus) == 1)
     )
     opening_shift_doc = _validate_invoice_opening_shift(
@@ -1902,6 +1925,19 @@ def _submit_invoice_once(invoice, data, submit_in_background=False):
         allow_closed_replay=final_replay,
         required=not final_replay,
     )
+    if cancelled_invoice:
+        # Somebody cancelled this sale on purpose. Sending it again must not undo that.
+        return {
+            "name": cancelled_invoice.name,
+            "status": 2,
+            "docstatus": 2,
+            "doctype": cancelled_invoice.doctype,
+            "replayed": True,
+            "idempotent": True,
+            "ledger_state": ledger_doc.get("state") if ledger_doc else None,
+            "client_request_id": client_request_id,
+            "message": _cancelled_sale_message(cancelled_invoice.name),
+        }
     _apply_offline_sale_time(invoice, offline_sale_time, opening_shift_doc)
     replay_response = _ledger_final_replay_response(ledger_doc)
     if replay_response:
