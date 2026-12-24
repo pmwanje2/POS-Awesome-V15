@@ -397,16 +397,61 @@ describe("a waiting sale the server does not accept", () => {
 		expect(memory.stock_cache_ready).toBe(true);
 	});
 
-	it("can still be sent after more than five refusals", async () => {
+	describe("after five refusals with a draft on the server", () => {
+		beforeEach(async () => {
+			await makeSale();
+			server.failure = failedCall(417, REASON);
+			await syncTimes(5);
+			server.failure = null;
+		});
+
+		it("is not sent by itself, also not days later", async () => {
+			await db
+				.table("write_queue")
+				.toCollection()
+				.modify({ last_attempt_at: "2026-01-01T00:00:00.000Z" });
+
+			await syncOfflineInvoices({ automatic: true });
+			await syncOfflineInvoices();
+
+			expect(server.calls(SUBMIT)).toBe(5);
+			expect(server.documents.get("sale-1")?.docstatus).toBe(0);
+			expect(getStuckOfflineInvoiceCount()).toBe(1);
+		});
+
+		it("becomes one submitted sale when the cashier tries again", async () => {
+			await retryOfflineInvoice(getOfflineInvoices()[0].queue_id);
+			await syncTimes(2);
+
+			expect([...server.documents.values()]).toEqual([
+				{ name: "INV-1", docstatus: 1 },
+			]);
+			expect(server.calls(SUBMIT)).toBe(6);
+			expect(getPendingOfflineInvoiceCount()).toBe(0);
+		});
+	});
+
+	it.each([
+		["a draft", null],
+		["no draft", failedCall(417, "No draft")],
+	])("must not be rung up again with %s", async (_, draftFailure) => {
 		await makeSale();
 		server.failure = failedCall(417, REASON);
-		await syncTimes(6);
+		server.draftFailure = draftFailure;
+		const toastStore = { show: vi.fn() };
+		const metrics = useQueueMetrics({
+			getCacheUsageEstimate: async () => ({}),
+			syncOfflineInvoices,
+			toastStore,
+		});
 
-		server.failure = null;
-		await syncOfflineInvoices();
-
-		expect(server.documents.get("sale-1")?.docstatus).toBe(1);
-		expect(getPendingOfflineInvoiceCount()).toBe(0);
+		for (let count = 0; count < 5; count += 1) {
+			await metrics.syncQueues({ requested: true });
+			const [message] = toastStore.show.mock.lastCall!;
+			expect(message.detail).toContain("Do not ring it up again");
+		}
+		const [message] = toastStore.show.mock.lastCall!;
+		expect(message.detail).toContain("no longer sent");
 	});
 
 	it("is reported as well when the server does not take a draft either", async () => {
