@@ -12,6 +12,7 @@ import {
 	initPromise,
 	memory,
 	retryOfflineInvoice,
+	saveOfflineInvoice,
 	setInvoiceOutboxMode,
 	syncOfflineInvoices,
 } from "../src/offline/index";
@@ -168,6 +169,22 @@ describe("a copy of an online sale that an earlier start left behind", () => {
 		onServer = { name: "INV-1", docstatus: 1 };
 		await syncOfflineInvoices();
 		expect(await db.table("invoice_outbox").count()).toBe(0);
+	});
+
+	it("asks for the PIN and sends nothing when the till is locked", async () => {
+		await leaveCopy();
+		await saveOfflineInvoice(sale({ posa_client_request_id: "sale-2" }));
+		failure = {
+			status: 403,
+			responseJSON: { exc_type: "TerminalLockedError" },
+		};
+
+		const result = await syncOfflineInvoices();
+
+		expect(result).toMatchObject({ locked: true, pending: 1, synced: 0 });
+		expect(calls(FIND)).toHaveLength(1);
+		expect(calls(SUBMIT)).toEqual([]);
+		expect(await db.table("invoice_outbox").count()).toBe(1);
 	});
 
 	it("is shown when the server refuses the question", async () => {

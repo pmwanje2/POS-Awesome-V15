@@ -89,6 +89,26 @@ describe("waiting payments on the payments page", () => {
 		expect(sent()).toBe(1);
 	});
 
+	it("ask for the PIN when only the server knows that the till is locked", async () => {
+		const store = useEmployeeStore();
+		store.applyTerminalState({ locked: false, active_cashier: "cashier" });
+		await until(() => expect(sent()).toBe(1));
+		call.mockImplementation(async (request: any) => {
+			if (request?.method !== PAY) return { message: null };
+			throw {
+				status: 403,
+				responseJSON: { exc_type: "TerminalLockedError" },
+			};
+		});
+		await saveOfflinePayment({
+			args: { payload: { client_request_id: "payment-2" } },
+		});
+
+		handlers.get("server-online")?.();
+
+		await until(() => expect(store.isLocked).toBe(true));
+	}, 30_000);
+
 	it("are sent at once when the server answers again and the till is unlocked", async () => {
 		useEmployeeStore().applyTerminalState({
 			locked: false,

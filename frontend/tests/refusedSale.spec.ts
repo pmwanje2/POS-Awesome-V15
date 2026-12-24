@@ -19,17 +19,26 @@ import {
 	saveOfflineCashMovement,
 	saveOfflineCustomer,
 	saveOfflineInvoice,
+	saveOfflinePayment,
 	syncOfflineCashMovements,
+	syncOfflineCustomers,
 	syncOfflineInvoices,
+	syncOfflinePayments,
 } from "../src/offline/index";
 import { syncInvoiceOutboxResource } from "../src/offline/invoiceOutbox";
+import CashMovementView from "../src/posapp/components/pos/cash/CashMovementView.vue";
 import OfflineInvoicesDialog from "../src/posapp/components/OfflineInvoices.vue";
 import { useQueueMetrics } from "../src/posapp/composables/runtime/useQueueMetrics";
 import { useEmployeeStore } from "../src/posapp/stores/employeeStore";
+import { useUIStore } from "../src/posapp/stores/uiStore";
 import { useSyncStore } from "../src/posapp/stores/syncStore";
 
 const SUBMIT = "posawesome.posawesome.api.invoices.submit_invoice";
 const SAVE_DRAFT = "posawesome.posawesome.api.invoices.update_invoice";
+const SAVE_CUSTOMER = "posawesome.posawesome.api.customers.create_customer";
+const PAY = "posawesome.posawesome.api.payment_entry.process_pos_payment";
+const MOVE_CASH =
+	"posawesome.posawesome.api.cash_movement.service.create_pos_expense";
 const LOCKED = "This POS terminal is locked. Verify a cashier PIN to continue.";
 /** The server says it in its own language. Only the type is always the same. */
 const LOCKED_ANSWER = failedCall(403, "Diese Kasse ist gesperrt.", {
@@ -84,12 +93,15 @@ function createServer() {
 	const server = {
 		documents,
 		failure: null as ReturnType<typeof failedCall> | null,
+		/** Only this sale fails. */
+		failureOf: {} as Record<string, ReturnType<typeof failedCall>>,
 		draftFailure: null as ReturnType<typeof failedCall> | null,
 		losesDraftAnswer: false,
 		call: vi.fn(async ({ method, args }: any) => {
 			if (method === SUBMIT) {
 				if (server.failure) throw server.failure;
 				const id = args.invoice.posa_client_request_id;
+				if (server.failureOf[id]) throw server.failureOf[id];
 				const document = documents.get(id) || {
 					name: `INV-${documents.size + 1}`,
 					docstatus: 0,
@@ -568,6 +580,207 @@ describe("a waiting sale the server does not accept", () => {
 		expect(server.calls(SUBMIT)).toBe(4);
 		expect(getOfflineInvoices()).toHaveLength(0);
 	});
+
+	it.each([
+		...SERVER_TROUBLE,
+		["the connection is lost", failedCall(0)] as const,
+		["the application is not there", failedCall(502)] as const,
+		SIGNED_OUT[0]!,
+	])("stops at the first sale while %s", async (_, failure) => {
+		await makeSale("sale-1");
+		await makeSale("sale-2");
+		await makeSale("sale-3");
+		server.failure = failure;
+
+		const result = await syncOfflineInvoices({ automatic: true });
+
+		expect(server.calls(SUBMIT)).toBe(1);
+		expect(result).toMatchObject({ pending: 3, synced: 0 });
+		expect(result.locked).toBeFalsy();
+		// The others are as they were before.
+		const rows = await db.table("write_queue").toArray();
+		expect(rows.slice(1)).toEqual([
+			expect.objectContaining({
+				status: "pending",
+				last_attempt_at: null,
+				last_error: null,
+			}),
+			expect.objectContaining({
+				status: "pending",
+				last_attempt_at: null,
+				last_error: null,
+			}),
+		]);
+	});
+
+	it.each([500, 504])(
+		"does not hold up the other sales when it breaks the server every time (%i)",
+		async (status) => {
+			await makeSale("sale-1");
+			await makeSale("sale-2");
+			await makeSale("sale-3");
+			server.failureOf["sale-1"] = failedCall(status);
+
+			await syncTimes(2);
+
+			expect([...server.documents.keys()]).toEqual(["sale-2", "sale-3"]);
+			expect(getPendingOfflineInvoiceCount()).toBe(1);
+		},
+	);
+
+	it("keeps the state of a refused sale that the sync did not reach", async () => {
+		await makeSale("sale-1");
+		await makeSale("sale-2");
+		server.failureOf["sale-2"] = failedCall(417, REASON);
+		server.failureOf["sale-1"] = failedCall(500);
+		await syncTimes(2);
+		const before = getOfflineInvoices()[1];
+		expect(before).toMatchObject({ status: "failed", retry_count: 1 });
+		await db
+			.table("write_queue")
+			.where("idempotency_key")
+			.equals("invoice:sale-1")
+			.modify({ last_attempt_at: null });
+
+		await syncOfflineInvoices();
+
+		expect(getOfflineInvoices()[1]).toEqual(before);
+	});
+
+	describe.each([
+		[
+			"customers",
+			SAVE_CUSTOMER,
+			(id: number) =>
+				saveOfflineCustomer({ args: { customer_name: `New ${id}` } }),
+			syncOfflineCustomers,
+		],
+		[
+			"payments",
+			PAY,
+			(id: number) =>
+				saveOfflinePayment({
+					args: { payload: { client_request_id: `payment-${id}` } },
+				}),
+			syncOfflinePayments,
+		],
+		[
+			"cash movements",
+			MOVE_CASH,
+			(id: number) =>
+				saveOfflineCashMovement({
+					method: MOVE_CASH,
+					args: { payload: { client_request_id: `cash-${id}` } },
+				}),
+			syncOfflineCashMovements,
+		],
+	])("the sync of waiting %s", (_name, method, save, sync) => {
+		it.each([
+			["the till is locked", LOCKED_ANSWER, true],
+			...SERVER_TROUBLE.map(([when, answer]) => [when, answer, false]),
+		] as const)(
+			"stops at the first one while %s",
+			async (_when, failure, locked) => {
+				for (const id of [1, 2, 3]) await save(id);
+				server.failure = failure as any;
+
+				const result: any = await sync();
+
+				expect(server.calls(method)).toBe(1);
+				expect(result).toMatchObject({ pending: 3, synced: 0 });
+				expect(Boolean(result.locked)).toBe(locked);
+
+				server.failure = null;
+				await sync();
+				expect(server.calls(method)).toBe(4);
+			},
+		);
+	});
+
+	it.each([
+		["sales", syncOfflineInvoices],
+		["payments", syncOfflinePayments],
+	])(
+		"sends no %s when the till is locked for the new customers already",
+		async (_, sync) => {
+			await saveOfflineCustomer({ args: { customer_name: "New" } });
+			await makeSale();
+			await saveOfflinePayment({
+				args: { payload: { client_request_id: "payment-1" } },
+			});
+			server.failure = LOCKED_ANSWER;
+
+			const result = await sync();
+
+			expect(result).toMatchObject({ locked: true, pending: 1 });
+			expect(server.calls(SAVE_CUSTOMER)).toBe(1);
+			expect(server.calls(SUBMIT) + server.calls(PAY)).toBe(0);
+		},
+	);
+
+	it("asks for the PIN once and sends no cash movement when the till is locked", async () => {
+		const syncOfflineCashMovements = vi.fn();
+		const lockTerminal = vi.fn();
+		await useQueueMetrics({
+			getCacheUsageEstimate: async () => ({}),
+			syncOfflineInvoices: async () => ({ locked: true }),
+			syncOfflineCashMovements,
+			lockTerminal,
+		}).syncQueues();
+
+		expect(syncOfflineCashMovements).not.toHaveBeenCalled();
+		expect(lockTerminal).toHaveBeenCalledTimes(1);
+	});
+
+	it("asks for the PIN when only a cash movement finds the till locked", async () => {
+		const lockTerminal = vi.fn();
+		await useQueueMetrics({
+			getCacheUsageEstimate: async () => ({}),
+			syncOfflineInvoices: async () => ({ synced: 1 }),
+			syncOfflineCashMovements: async () => ({ locked: true }),
+			lockTerminal,
+		}).syncQueues();
+
+		expect(lockTerminal).toHaveBeenCalledTimes(1);
+	});
+
+	it("asks for the PIN on the page of the cash movements", async () => {
+		await saveOfflineCashMovement({
+			method: MOVE_CASH,
+			args: { payload: { client_request_id: "cash-1" } },
+		});
+		useEmployeeStore().applyTerminalState({
+			locked: false,
+			active_cashier: "cashier@example.com",
+		});
+		useUIStore().$patch({
+			posProfile: { name: "Main POS" },
+			posOpeningShift: { name: "SHIFT-1" },
+		} as any);
+		vi.stubGlobal("frappe", {
+			call: async (request: any) => {
+				const answer = await server.call(request);
+				request.callback?.(answer);
+				return answer;
+			},
+		});
+		const page = shallowMount(CashMovementView, {
+			global: { mocks: { __: (text: string) => text } },
+		});
+		const syncButton = () => page.get('v-btn[color="warning"]');
+		await vi.waitFor(syncButton, { timeout: 10_000 });
+		server.failure = LOCKED_ANSWER;
+
+		await syncButton().trigger("click");
+
+		await vi.waitFor(() => expect(server.calls(MOVE_CASH)).toBe(1), {
+			timeout: 10_000,
+		});
+		await vi.waitFor(() => expect(useEmployeeStore().isLocked).toBe(true), {
+			timeout: 5_000,
+		});
+		page.unmount();
+	}, 30_000);
 
 	it.each(SERVER_TROUBLE)(
 		"is not sent every time while %s",
