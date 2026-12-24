@@ -1,0 +1,214 @@
+// @vitest-environment jsdom
+
+import "fake-indexeddb/auto";
+
+import { shallowMount } from "@vue/test-utils";
+import { createPinia, setActivePinia } from "pinia";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Some modules translate their texts while they are loading.
+vi.hoisted(() => {
+	(globalThis as any).__ = (text: string) => text;
+});
+
+// The layout is real. Its large children are not part of these tests.
+vi.mock("../src/posapp/components/Navbar.vue", () => ({
+	default: {
+		name: "Navbar",
+		props: [
+			"networkOnline",
+			"serverOnline",
+			"serverConnecting",
+			"manualOffline",
+			"pendingInvoices",
+		],
+		emits: ["toggle-offline", "sync-invoices"],
+		render: () => null,
+	},
+}));
+vi.mock("../src/posapp/components/pos/shell/ClosingDialog.vue", () => ({
+	default: { name: "ClosingDialog", render: () => null },
+}));
+// The layout direction needs Vuetify and has nothing to do with the connection.
+vi.mock("../src/posapp/composables/core/useRtl", () => ({
+	useRtl: () => ({ rtlClasses: {} }),
+}));
+
+import {
+	db,
+	initPromise,
+	memory,
+	saveOfflineInvoice,
+	setManualOffline,
+} from "../src/offline/index";
+import Navbar from "../src/posapp/components/Navbar.vue";
+import DefaultLayout from "../src/posapp/layouts/DefaultLayout.vue";
+import { useToastStore } from "../src/posapp/stores/toastStore";
+
+const SUBMIT = "posawesome.posawesome.api.invoices.submit_invoice";
+
+const server = { answers: true };
+let call: ReturnType<typeof vi.fn>;
+let wrapper: ReturnType<typeof shallowMount>;
+
+const navbar = () => wrapper.getComponent(Navbar);
+const submittedSales = () =>
+	call.mock.calls.filter(([request]) => request?.method === SUBMIT);
+const messages = () =>
+	useToastStore().history.map((entry) => `${entry.title} ${entry.detail}`);
+
+async function openTill() {
+	wrapper = shallowMount(DefaultLayout, {
+		global: { mocks: { __: (text: string) => text } },
+	});
+	await vi.waitFor(() =>
+		expect(navbar().props("serverConnecting")).toBe(false),
+	);
+}
+
+async function toggleOffline() {
+	navbar().vm.$emit("toggle-offline");
+	await wrapper.vm.$nextTick();
+}
+
+function makeSale() {
+	return saveOfflineInvoice({
+		invoice: {
+			customer: "CUST-1",
+			posa_client_request_id: "sale-1",
+			items: [{ item_code: "ITEM-1", item_name: "Item 1", qty: 1 }],
+		},
+		data: { idempotency_key: "sale-1" },
+	});
+}
+
+const waitSomeTime = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+describe("going online again after choosing Go Offline", () => {
+	beforeEach(async () => {
+		await initPromise;
+		await db.table("write_queue").clear();
+		localStorage.clear();
+		memory.offline_invoices = [];
+		setManualOffline(false);
+		delete (window as any).serverOnline;
+		server.answers = true;
+		call = vi.fn(async () => ({ message: {} }));
+		vi.stubGlobal("frappe", {
+			call,
+			session: { user: "cashier" },
+			boot: {},
+			datetime: { nowdate: () => "2026-01-01" },
+		});
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				if (!server.answers) throw new TypeError("Failed to fetch");
+				return { status: 200, ok: true };
+			}),
+		);
+		for (const level of ["log", "warn", "error"] as const) {
+			vi.spyOn(console, level).mockImplementation(() => {});
+		}
+		setActivePinia(createPinia());
+	});
+
+	afterEach(() => {
+		wrapper?.unmount();
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+	});
+
+	it("sends the waiting sale once, without a reload", async () => {
+		await openTill();
+		await toggleOffline();
+		await makeSale();
+		await waitSomeTime();
+		expect(submittedSales()).toHaveLength(0);
+
+		await toggleOffline();
+
+		await vi.waitFor(() => expect(submittedSales()).toHaveLength(1));
+		await waitSomeTime();
+		expect(submittedSales()).toHaveLength(1);
+		expect(submittedSales()[0][0].args.invoice).toMatchObject({
+			posa_client_request_id: "sale-1",
+		});
+		expect(navbar().props()).toMatchObject({
+			networkOnline: true,
+			serverOnline: true,
+			manualOffline: false,
+		});
+		const [row] = await db.table("write_queue").toArray();
+		expect(row?.status ?? "synced").toBe("synced");
+	});
+
+	it("says what to do when sync is chosen while the till is offline by choice", async () => {
+		await openTill();
+		await toggleOffline();
+		await makeSale();
+
+		navbar().vm.$emit("sync-invoices");
+		await waitSomeTime();
+
+		expect(submittedSales()).toHaveLength(0);
+		expect(messages().join("\n")).toContain("you chose to work offline");
+		expect(messages().join("\n")).toContain('Choose "Go Online"');
+	});
+
+	it("says what to do when sync is chosen while the server does not answer", async () => {
+		server.answers = false;
+		await openTill();
+		await makeSale();
+
+		navbar().vm.$emit("sync-invoices");
+		await waitSomeTime();
+
+		expect(submittedSales()).toHaveLength(0);
+		expect(messages().join("\n")).toContain("the till is offline");
+		expect(messages().join("\n")).toContain(
+			"Check the internet connection",
+		);
+	});
+
+	it("sends the waiting sale once when the server answers again, without any click", async () => {
+		// IndexedDB does not use these timers, so it keeps working.
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const realtime = new Map<string, () => void>();
+		(globalThis as any).frappe.realtime = {
+			socket: { connected: true, connect: vi.fn() },
+			on: (event: string, handler: () => void) =>
+				realtime.set(event, handler),
+			off: (event: string) => realtime.delete(event),
+		};
+		await openTill();
+		server.answers = false;
+		realtime.get("disconnect")?.();
+		await vi.waitFor(() =>
+			expect(navbar().props("serverOnline")).toBe(false),
+		);
+		await makeSale();
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(submittedSales()).toHaveLength(0);
+
+		server.answers = true;
+		await vi.advanceTimersByTimeAsync(60_000);
+
+		await vi.waitFor(() => expect(submittedSales()).toHaveLength(1));
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(submittedSales()).toHaveLength(1);
+		expect(navbar().props("serverOnline")).toBe(true);
+	});
+
+	it("does not show that message when the till tries by itself", async () => {
+		await openTill();
+		await toggleOffline();
+		await makeSale();
+
+		await toggleOffline();
+		await waitSomeTime();
+
+		expect(messages().join("\n")).not.toContain("No sales were sent");
+	});
+});
