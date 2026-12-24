@@ -26,10 +26,8 @@ let consecutiveFailures = 0;
 let consecutiveSuccesses = 0;
 const FAILURE_THRESHOLD = 2; // Number of failed checks before marking as disconnected
 const SUCCESS_THRESHOLD = 1; // Number of successful checks before marking as connected
-// Increase timeouts to avoid premature aborts on slower networks
-const DESK_TIMEOUT = 8000; // 8 seconds
-const STATIC_TIMEOUT = 8000; // 8 seconds
-const ORIGIN_TIMEOUT = 8000; // 8 seconds
+// Long enough to avoid premature aborts on slower networks
+const SERVER_TIMEOUT = 8000; // 8 seconds
 
 // Exponential backoff variables
 let checkInterval = 15000; // Start with 15s
@@ -81,46 +79,23 @@ function createTimeoutSignal(timeoutMs: number) {
 	};
 }
 
-async function fetchWithTimeout(
-	input: RequestInfo | URL,
-	init: RequestInit,
-	timeoutMs: number,
-) {
-	const timeout = createTimeoutSignal(timeoutMs);
+/**
+ * Asks the application itself. The web server in front of it still delivers files while
+ * the application is down, and a network sign-in answers every address with its own page.
+ */
+async function isServerAnswering() {
+	const timeout = createTimeoutSignal(SERVER_TIMEOUT);
 	try {
-		return await fetch(input, { ...init, signal: timeout.signal });
+		const response = await fetch("/api/method/ping", {
+			cache: "no-store",
+			signal: timeout.signal,
+		});
+		return response.ok && (await response.json())?.message === "pong";
+	} catch {
+		return false;
 	} finally {
 		timeout.dispose();
 	}
-}
-
-export async function resolvesAnyTrue(checks: Promise<boolean>[]) {
-	if (!checks.length) {
-		return false;
-	}
-
-	return new Promise<boolean>((resolve) => {
-		let remaining = checks.length;
-		let settled = false;
-		const completeFalse = () => {
-			remaining -= 1;
-			if (!settled && remaining === 0) {
-				settled = true;
-				resolve(false);
-			}
-		};
-
-		checks.forEach((check) => {
-			Promise.resolve(check).then((result) => {
-				if (result && !settled) {
-					settled = true;
-					resolve(true);
-					return;
-				}
-				completeFalse();
-			}, completeFalse);
-		});
-	});
 }
 
 // Manual retry function (to be called from UI)
@@ -230,38 +205,7 @@ export async function checkNetworkConnectivity(
 		let isConnected = false;
 		let isInternetReachable = false;
 
-		const deskRequest = fetchWithTimeout(
-			"/app",
-			{
-				method: "HEAD",
-				cache: "no-cache",
-			},
-			DESK_TIMEOUT,
-		).then((r) => r.status < 500);
-
-		const staticRequest = fetchWithTimeout(
-			"/assets/frappe/images/frappe-logo.png",
-			{
-				method: "HEAD",
-				cache: "no-cache",
-			},
-			STATIC_TIMEOUT,
-		).then((r) => r.status < 500);
-
-		const originRequest = fetchWithTimeout(
-			window.location.origin,
-			{
-				method: "HEAD",
-				cache: "no-cache",
-			},
-			ORIGIN_TIMEOUT,
-		).then((r) => r.status < 500);
-
-		const localCheck = resolvesAnyTrue([
-			deskRequest,
-			staticRequest,
-			originRequest,
-		]);
+		const serverCheck = isServerAnswering();
 
 		const externalCheck = (async () => {
 			try {
@@ -280,11 +224,15 @@ export async function checkNetworkConnectivity(
 			}
 		})();
 
-		const [localResult, internetResult] = await Promise.all([
-			localCheck,
+		const [serverResult, internetResult] = await Promise.all([
+			serverCheck,
 			externalCheck,
 		]);
-		isConnected = localResult;
+		if (isManualOffline()) {
+			// "Go Offline" was chosen while this check was running.
+			return;
+		}
+		isConnected = serverResult;
 		isInternetReachable = internetResult;
 
 		// Debounce logic for network/server status

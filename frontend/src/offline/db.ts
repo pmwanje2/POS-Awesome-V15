@@ -1106,7 +1106,8 @@ function statusDateRange(
 
 async function pruneInvoiceOutboxRows(cutoff: number, cutoffIso: string) {
 	let deleted = 0;
-	for (const status of ["acknowledged", "dead_letter"]) {
+	// Exhausted requests are unresolved sales, not disposable cache entries.
+	for (const status of ["acknowledged"]) {
 		deleted += await pruneCollectionInChunks(
 			"invoice_outbox",
 			(table) =>
@@ -1325,7 +1326,172 @@ export function toggleManualOffline() {
 	setManualOffline(!memory.manual_offline);
 }
 
+const INVOICE_INTENT_PREFIX = "posa_invoice_intent_";
+
+const WAITING_WORK_NAMES: Record<string, [string, string]> = {
+	invoice: ["sale", "sales"],
+	payment: ["payment", "payments"],
+	customer: ["customer", "customers"],
+	cash_movement: ["cash movement", "cash movements"],
+};
+
+const LEGACY_QUEUE_ENTITY: Record<string, string> = {
+	offline_invoices: "invoice",
+	offline_payments: "payment",
+	offline_customers: "customer",
+	offline_cash_movements: "cash_movement",
+};
+
+/**
+ * Work the server has not confirmed. One sale can be stored in the write queue,
+ * the invoice outbox and the intent journal, so entries are keyed by request ID.
+ * The value tells whether every stored copy has used up its automatic attempts.
+ */
+async function readWaitingOfflineWork() {
+	if (!db.isOpen()) await db.open();
+	const [writes, outbox, legacy] = await Promise.all([
+		db.table("write_queue").toArray(),
+		db.table("invoice_outbox").toArray(),
+		db.table("queue").toArray(),
+	]);
+	const waiting = new Map<string, boolean>();
+	const add = (entity: string, id: unknown, exhausted: boolean) => {
+		const key = `${entity}:${id}`;
+		waiting.set(key, exhausted && (waiting.get(key) ?? true));
+	};
+	const requestId = (entry: AnyRecord) =>
+		entry?.invoice?.posa_client_request_id;
+
+	for (const row of writes) {
+		if (row.status === "synced") continue;
+		add(
+			row.entity_type,
+			requestId(row.payload) || row.idempotency_key || row.queue_id,
+			row.status === "dead_letter",
+		);
+	}
+	for (const row of legacy) {
+		if (!Array.isArray(row.value)) continue;
+		row.value.forEach((entry: AnyRecord, index: number) =>
+			add(
+				LEGACY_QUEUE_ENTITY[row.key] || "invoice",
+				requestId(entry) || entry?.idempotency_key || `#${index}`,
+				false,
+			),
+		);
+	}
+	for (const row of outbox) {
+		if (row.status === "acknowledged") continue;
+		add("invoice", row.client_request_id, row.status === "dead_letter");
+	}
+	if (typeof localStorage !== "undefined") {
+		for (const key of Object.keys(localStorage)) {
+			if (!key.startsWith(INVOICE_INTENT_PREFIX)) continue;
+			const id = decodeURIComponent(
+				key.slice(INVOICE_INTENT_PREFIX.length),
+			);
+			if (!waiting.has(`invoice:${id}`)) add("invoice", id, false);
+		}
+	}
+	for (const row of outbox) {
+		if (row.status === "acknowledged") {
+			waiting.delete(`invoice:${row.client_request_id}`);
+		}
+	}
+	return waiting;
+}
+
+function describeWaitingOfflineWork(
+	waiting: Map<string, boolean>,
+	restWasCleared = false,
+) {
+	const entities = [...waiting.keys()].map((key) => key.split(":")[0]);
+	const parts = Object.entries(WAITING_WORK_NAMES)
+		.map(([entity, [one, many]]) => {
+			const count = entities.filter((name) => name === entity).length;
+			return count ? `${count} ${count === 1 ? one : many}` : "";
+		})
+		.filter(Boolean);
+	const list =
+		parts.length > 1
+			? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`
+			: parts[0];
+	const stuck = [...waiting.keys()].filter((key) => waiting.get(key));
+	const stuckSales = stuck.filter((key) => key.startsWith("invoice:"));
+	const one = waiting.size === 1;
+	const outcome = restWasCleared
+		? `${one ? "It was" : "They were"} kept.`
+		: "Nothing was deleted.";
+	const sentences = [
+		`${list} on this till ${one ? "has" : "have"} not reached the server yet. ${outcome}`,
+	];
+	if (stuck.length < waiting.size) {
+		sentences.push(
+			restWasCleared
+				? `Choose "Sync Offline Sales" in the menu to send ${one ? "it" : "them"}.`
+				: 'Connect to the internet and choose "Sync Offline Sales" in the menu, then try again.',
+		);
+		if (entities.includes("payment")) {
+			sentences.push("Open the Payments page to send waiting payments.");
+		}
+	}
+	if (stuck.length) {
+		const single = stuck.length === 1;
+		sentences.push(
+			`${one ? "It" : `${stuck.length} of them`} ${single ? "is" : "are"} no longer sent automatically.`,
+		);
+		if (stuckSales.length) {
+			sentences.push(
+				'Open "Offline Invoices" and choose "Try again" or "Send" to send a sale.',
+			);
+		}
+		if (stuckSales.length < stuck.length) {
+			sentences.push(
+				`Ask your manager or support to recover ${stuckSales.length ? "the rest" : single ? "it" : "them"}.`,
+			);
+		}
+	}
+	return sentences.join(" ");
+}
+
+async function readWaitingOfflineWorkOrRefuse() {
+	try {
+		return await readWaitingOfflineWork();
+	} catch (error) {
+		console.error("Failed to read waiting offline work", error);
+		throw new Error(
+			"The till could not check whether sales are still waiting. Nothing was deleted. Reload the page and try again, or ask support.",
+		);
+	}
+}
+
+/** Every function that deletes the POS database or its journals must call this first. */
+export async function assertOfflineDataCanBeCleared() {
+	const waiting = await readWaitingOfflineWorkOrRefuse();
+	if (waiting.size) throw new Error(describeWaitingOfflineWork(waiting));
+}
+
+/**
+ * Clears what the till can load again and keeps work the server has not
+ * confirmed. Returns a text about the kept work, or "" if there was none.
+ */
+export async function clearCacheKeepingWaitingWork() {
+	const waiting = await readWaitingOfflineWorkOrRefuse();
+	if (!waiting.size) {
+		await forceClearAllCache();
+		return "";
+	}
+	await clearDerivedOfflineCaches();
+	// Otherwise the till would ask the server for changes only.
+	await db.table("sync_state").clear();
+	Object.keys(localStorage)
+		.filter((key) => key.startsWith("posa_sync_state::"))
+		.forEach((key) => localStorage.removeItem(key));
+	return describeWaitingOfflineWork(waiting, true);
+}
+
 export async function clearAllCache() {
+	await assertOfflineDataCanBeCleared();
 	try {
 		if (db.isOpen()) {
 			await db.close();
@@ -1334,6 +1500,7 @@ export async function clearAllCache() {
 		await db.open();
 	} catch (e) {
 		console.error("Failed to clear IndexedDB cache", e);
+		throw e;
 	}
 
 	if (typeof localStorage !== "undefined") {

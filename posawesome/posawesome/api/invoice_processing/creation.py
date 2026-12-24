@@ -59,6 +59,8 @@ import json
 import hashlib
 import time
 from contextlib import contextmanager
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from frappe.utils import money_in_words
 from frappe.utils.background_jobs import enqueue
 
@@ -73,6 +75,7 @@ FINAL_LEDGER_STATES = {STATE_SUBMITTED, STATE_POST_SUBMIT_DONE}
 AUTHORITATIVE_CASHIER_FIELD = "posa_cashier"
 CLIENT_CASHIER_KEYS = {AUTHORITATIVE_CASHIER_FIELD, "_posa_authoritative_cashier"}
 TRUSTED_SHIFT_AUDIT_KEY = "_posa_shift_reassignment_audit"
+OFFLINE_CREATED_AT_KEY = "_posa_offline_created_at"
 TRUSTED_SHIFT_SOURCES = {"offline_sync", "submitted_amendment"}
 DEADLOCK_RETRY_DELAYS = (0.08, 0.2)
 
@@ -502,6 +505,23 @@ def _ledger_final_replay_response(ledger_doc):
     return _ledger_response(ledger_doc, replayed=True)
 
 
+def _cancelled_sale_message(invoice_name):
+    return _(
+        "This sale was cancelled on the server (invoice {0}) and was not entered again. "
+        "Ask your supervisor before you enter it as a new sale."
+    ).format(invoice_name)
+
+
+def _find_cancelled_invoice(existing_by_request, ledger_doc, doctype, pos_profile, company):
+    """The invoice an earlier attempt of this request made, if somebody cancelled it since."""
+
+    earlier = existing_by_request
+    invoice_name = ledger_doc and ledger_doc.get("invoice_name")
+    if not earlier and invoice_name and frappe.db.exists(doctype, invoice_name):
+        earlier = _get_scoped_invoice_doc(doctype, invoice_name, pos_profile, company, "read")
+    return earlier if earlier and cint(earlier.docstatus) == 2 else None
+
+
 def _wait_for_submission_ledger_result(ledger_doc, timeout_seconds=12, interval_seconds=0.25):
     """Wait for the request currently owning this ledger to publish a replayable result."""
 
@@ -923,6 +943,7 @@ def trusted_invoice_shift_reassignment(invoice, data, source):
         ),
         "source_invoice_name": invoice.get("name") or invoice.get("amended_from"),
         "original_opening_shift": original_shift_name or None,
+        "original_opening_start": _doc_value(original_shift, "period_start_date"),
         "original_opening_user": _doc_value(original_shift, "user"),
         "original_opening_status": _doc_value(original_shift, "status"),
         "original_closing_shift": _doc_value(original_shift, "pos_closing_shift"),
@@ -1126,6 +1147,48 @@ def _apply_manual_posting_controls(payload):
     today = _safe_date_string(nowdate())
     if posting_date and today and posting_date != today:
         payload["set_posting_time"] = 1
+
+
+def _pop_offline_sale_time(payload):
+    """Return when a till made an offline sale, in site time.
+
+    Call this before ``_apply_manual_posting_controls``: only then does
+    ``set_posting_time`` mean that the cashier chose the posting date.
+    """
+
+    created_at = payload.pop(OFFLINE_CREATED_AT_KEY, None)
+    if not created_at or cint(payload.get("set_posting_time")):
+        return None
+
+    from frappe.utils import get_system_timezone
+
+    try:
+        created_at = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return created_at.astimezone(ZoneInfo(get_system_timezone())).replace(tzinfo=None)
+
+
+def _apply_offline_sale_time(payload, sale_time, opening_shift):
+    """Post an offline sale at the time it was made, not at the time it was sent.
+
+    The time comes from the clock of the till, which can be wrong. It is never
+    later than now and never earlier than the opening of the sale's shift.
+    """
+
+    if not sale_time:
+        return
+
+    from frappe.utils import get_datetime, now_datetime
+
+    audit = getattr(frappe.flags, "posa_trusted_shift_audit", None) or {}
+    opened_at = audit.get("original_opening_start") or _doc_value(opening_shift, "period_start_date")
+    if opened_at:
+        sale_time = max(sale_time, get_datetime(opened_at))
+    sale_time = min(sale_time, now_datetime())
+    payload["posting_date"] = sale_time.strftime("%Y-%m-%d")
+    payload["posting_time"] = sale_time.strftime("%H:%M:%S")
+    payload["set_posting_time"] = 1
 
 
 def _build_fresh_invoice_payload(data, doctype):
@@ -1499,6 +1562,7 @@ def update_invoice(data):
     if not doctype_supports_client_request_id(data.get("doctype") or "Sales Invoice"):
         strip_invoice_client_request_id(data)
     _sanitize_delivery_dates(data)
+    offline_sale_time = _pop_offline_sale_time(data)
     _apply_manual_posting_controls(data)
     _strip_client_freebies_from_payload(data)
     # Determine doctype based on POS Profile setting. Submitted-invoice
@@ -1511,7 +1575,8 @@ def update_invoice(data):
     ignore_pricing_rule = 1 if cint(data.get("is_return")) else profile_ignore_pricing_rule
     # Never trust a stale/client-edited copy of this POS Profile setting.
     data["ignore_pricing_rule"] = ignore_pricing_rule
-    _validate_invoice_opening_shift(profile_doc, data, required=True)
+    opening_shift_doc = _validate_invoice_opening_shift(profile_doc, data, required=True)
+    _apply_offline_sale_time(data, offline_sale_time, opening_shift_doc)
     forced_doctype = data.pop("_force_invoice_doctype", None)
     doctype = "Sales Invoice"
     if forced_doctype in {"Sales Invoice", "POS Invoice"}:
@@ -1524,6 +1589,20 @@ def update_invoice(data):
     authoritative_cashier = get_active_terminal_cashier(pos_profile)
 
     return_validity_enabled, default_validity_days = _get_return_validity_settings(pos_profile)
+
+    if client_request_id and not data.get("name"):
+        # The till does not know the draft if the answer to its first call was lost.
+        earlier = find_invoice_by_client_request_id(
+            client_request_id,
+            preferred_doctype=doctype,
+            pos_profile=pos_profile,
+            company=company,
+        )
+        if earlier and cint(earlier.docstatus) == 2:
+            frappe.throw(_cancelled_sale_message(earlier.name))
+        if earlier and cint(earlier.docstatus) == 0:
+            doctype = earlier.doctype
+            data.update({"name": earlier.name, "doctype": doctype})
 
     invoice_doc = _get_mutable_invoice_doc(
         data,
@@ -1780,6 +1859,7 @@ def _submit_invoice_once(invoice, data, submit_in_background=False):
     _strip_client_cashier_identity(invoice, data)
     client_request_id = normalize_invoice_request_identity(invoice, data)
     _sanitize_delivery_dates(invoice)
+    offline_sale_time = _pop_offline_sale_time(invoice)
     _apply_manual_posting_controls(invoice)
     submit_in_background = cint(submit_in_background)
     _strip_client_freebies_from_payload(invoice)
@@ -1830,8 +1910,12 @@ def _submit_invoice_once(invoice, data, submit_in_background=False):
         company=company,
         permission_type="read",
     )
+    cancelled_invoice = _find_cancelled_invoice(
+        existing_by_request, ledger_doc, doctype, pos_profile, company
+    )
     final_replay = bool(
-        (ledger_doc and ledger_doc.get("state") in FINAL_LEDGER_STATES)
+        cancelled_invoice
+        or (ledger_doc and ledger_doc.get("state") in FINAL_LEDGER_STATES)
         or (existing_by_request and cint(existing_by_request.docstatus) == 1)
     )
     opening_shift_doc = _validate_invoice_opening_shift(
@@ -1841,6 +1925,20 @@ def _submit_invoice_once(invoice, data, submit_in_background=False):
         allow_closed_replay=final_replay,
         required=not final_replay,
     )
+    if cancelled_invoice:
+        # Somebody cancelled this sale on purpose. Sending it again must not undo that.
+        return {
+            "name": cancelled_invoice.name,
+            "status": 2,
+            "docstatus": 2,
+            "doctype": cancelled_invoice.doctype,
+            "replayed": True,
+            "idempotent": True,
+            "ledger_state": ledger_doc.get("state") if ledger_doc else None,
+            "client_request_id": client_request_id,
+            "message": _cancelled_sale_message(cancelled_invoice.name),
+        }
+    _apply_offline_sale_time(invoice, offline_sale_time, opening_shift_doc)
     replay_response = _ledger_final_replay_response(ledger_doc)
     if replay_response:
         return replay_response

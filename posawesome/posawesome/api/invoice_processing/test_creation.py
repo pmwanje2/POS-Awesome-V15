@@ -1,3 +1,4 @@
+import datetime
 import importlib.util
 import json
 import pathlib
@@ -1591,6 +1592,178 @@ class TestManualPostingDatePreservation(unittest.TestCase):
         self.assertEqual(invoice_doc.set_posting_time, 1)
         self.assertEqual(result["status"], 1)
 
+    def _send_offline_sale(self, method="submit_invoice", **payload):
+        """Send a sale made on a till in UTC+5 while the server clock shows 21 March, 18:00."""
+        utils = sys.modules["frappe.utils"]
+        utils.get_system_timezone = lambda: "Asia/Karachi"
+        utils.now_datetime = lambda: datetime.datetime(2026, 3, 21, 18, 0)
+        utils.get_datetime = lambda value: value
+        opening_shift = AttrDict(
+            name="POS-OPEN-0001", period_start_date=datetime.datetime(2026, 3, 20, 8, 0)
+        )
+        self.creation._validate_invoice_opening_shift = lambda *args, **kwargs: opening_shift
+
+        invoice_doc = self._build_invoice_doc(name="ACC-SINV-0001", set_posting_time=0)
+        invoice_doc.submit = lambda: setattr(invoice_doc, "docstatus", 1)
+
+        def fake_get_doc(*args):
+            if len(args) == 1:
+                invoice_doc.update(args[0])
+            return invoice_doc
+
+        self.creation.frappe.db.exists = lambda doctype, name: name == "ACC-SINV-0001"
+        self.creation.frappe.db.get_value = lambda *args, **kwargs: 0
+        self.creation.frappe.get_value = lambda *args, **kwargs: 0
+        self.creation.frappe.get_cached_value = lambda *args, **kwargs: 0
+        self.creation.frappe.get_doc = fake_get_doc
+        self.creation._save_draft_with_latest_timestamp = lambda doc: doc
+        self.creation._apply_invoice_gift_card_settlement = lambda *args, **kwargs: None
+        self.creation._process_post_submit_payments = lambda *args, **kwargs: None
+
+        invoice = {
+            "doctype": "Sales Invoice",
+            "pos_profile": "Main POS",
+            "company": "Test Company",
+            "currency": "USD",
+            "customer": "CUST-0001",
+            "posting_date": "2026-03-21",
+            "items": [],
+            "payments": [],
+            **payload,
+        }
+        if method == "submit_invoice":
+            invoice["name"] = "ACC-SINV-0001"
+            self.creation.submit_invoice(json.dumps(invoice), json.dumps({}))
+        else:
+            self.creation.update_invoice(json.dumps(invoice))
+        return (
+            invoice_doc.get("posting_date"),
+            invoice_doc.get("posting_time"),
+            invoice_doc.get("set_posting_time"),
+        )
+
+    def test_offline_sale_keeps_the_time_it_was_made(self):
+        for method in ("submit_invoice", "update_invoice"):
+            with self.subTest(method=method):
+                self.assertEqual(
+                    self._send_offline_sale(
+                        method, _posa_offline_created_at="2026-03-21T04:12:34.567Z"
+                    ),
+                    ("2026-03-21", "09:12:34", 1),
+                )
+
+    def test_offline_sale_sent_the_next_day_keeps_its_date_and_time(self):
+        self.assertEqual(
+            self._send_offline_sale(
+                posting_date="2026-03-20", _posa_offline_created_at="2026-03-20T15:30:00.000Z"
+            ),
+            ("2026-03-20", "20:30:00", 1),
+        )
+
+    def test_offline_sale_is_never_dated_in_the_future(self):
+        self.assertEqual(
+            self._send_offline_sale(_posa_offline_created_at="2027-01-01T00:00:00.000Z"),
+            ("2026-03-21", "18:00:00", 1),
+        )
+
+    def test_offline_sale_is_never_dated_before_the_shift_opened(self):
+        self.assertEqual(
+            self._send_offline_sale(_posa_offline_created_at="1970-01-01T00:00:00.000Z"),
+            ("2026-03-20", "08:00:00", 1),
+        )
+
+    def test_offline_sale_moved_to_a_new_shift_keeps_the_limit_of_its_own_shift(self):
+        self.creation.frappe.flags.posa_trusted_shift_audit = {
+            "original_opening_start": datetime.datetime(2026, 3, 19, 8, 0)
+        }
+        self.addCleanup(delattr, self.creation.frappe.flags, "posa_trusted_shift_audit")
+        self.assertEqual(
+            self._send_offline_sale(_posa_offline_created_at="2026-03-19T10:00:00.000Z"),
+            ("2026-03-19", "15:00:00", 1),
+        )
+
+    def test_offline_sale_keeps_a_posting_date_the_cashier_chose(self):
+        self.assertEqual(
+            self._send_offline_sale(
+                posting_date="2026-03-02",
+                set_posting_time=1,
+                _posa_offline_created_at="2026-03-21T04:12:34.567Z",
+            )[0],
+            "2026-03-02",
+        )
+
+    def test_saving_a_draft_again_updates_the_draft_of_the_same_request(self):
+        draft = self._build_invoice_doc(name="ACC-SINV-0001", posa_client_request_id="sale-1")
+        original_find_invoice = self.creation.find_invoice_by_client_request_id
+        self.addCleanup(
+            setattr, self.creation, "find_invoice_by_client_request_id", original_find_invoice
+        )
+        self.creation.find_invoice_by_client_request_id = (
+            lambda request_id, **_scope: draft if request_id == "sale-1" else None
+        )
+
+        def get_doc(*args):
+            self.assertEqual(args, ("Sales Invoice", "ACC-SINV-0001"), "a second document was made")
+            return draft
+
+        self.creation.frappe.get_doc = get_doc
+        self.creation.frappe.db.exists = lambda _doctype, name: name == "ACC-SINV-0001"
+        self.creation.frappe.db.get_value = lambda *args, **kwargs: 0
+        self.creation.frappe.get_cached_value = lambda *args, **kwargs: 0
+        self.creation._save_draft_with_latest_timestamp = lambda doc: doc
+
+        result = self.creation.update_invoice(
+            json.dumps(
+                {
+                    "doctype": "Sales Invoice",
+                    "pos_profile": "Main POS",
+                    "company": "Test Company",
+                    "currency": "USD",
+                    "customer": "CUST-0001",
+                    "posting_date": "2026-03-21",
+                    "posa_client_request_id": "sale-1",
+                    "items": [],
+                    "payments": [],
+                }
+            )
+        )
+
+        self.assertEqual(result["name"], "ACC-SINV-0001")
+
+    def test_a_cancelled_sale_does_not_become_a_new_draft(self):
+        cancelled = self._build_invoice_doc(
+            name="ACC-SINV-0001", docstatus=2, posa_client_request_id="sale-1"
+        )
+        self.addCleanup(
+            setattr,
+            self.creation,
+            "find_invoice_by_client_request_id",
+            self.creation.find_invoice_by_client_request_id,
+        )
+        self.creation.find_invoice_by_client_request_id = lambda *_args, **_scope: cancelled
+        self.creation.frappe.get_doc = Mock(side_effect=AssertionError("a new draft was made"))
+
+        with self.assertRaisesRegex(Exception, "cancelled on the server"):
+            self.creation.update_invoice(
+                json.dumps(
+                    {
+                        "doctype": "Sales Invoice",
+                        "pos_profile": "Main POS",
+                        "company": "Test Company",
+                        "customer": "CUST-0001",
+                        "posa_client_request_id": "sale-1",
+                        "items": [],
+                        "payments": [],
+                    }
+                )
+            )
+
+    def test_offline_sale_with_an_unreadable_time_is_still_accepted(self):
+        self.assertEqual(
+            self._send_offline_sale(_posa_offline_created_at="yesterday"),
+            ("2026-03-21", None, 0),
+        )
+
     def test_submit_invoice_recalculates_existing_draft_with_non_inclusive_pos_tax(self):
         tax_row = {
             "charge_type": "On Net Total",
@@ -2234,6 +2407,88 @@ class TestInvoiceIdempotency(unittest.TestCase):
         self.assertEqual(result["status"], 1)
         self.assertTrue(result["replayed"])
         self.creation.get_active_terminal_cashier.assert_not_called()
+
+    def _retry_cancelled_sale(self, *, known_by_invoice, ledger_state):
+        """Send a sale again whose invoice was cancelled on the server."""
+        invoice_doc = FakeDoc(
+            doctype="Sales Invoice",
+            name="ACC-SINV-CANCELLED-0001",
+            docstatus=2,
+            pos_profile="Main POS",
+            company="Test Company",
+        )
+        ledger_doc = ledger_state and FakeDoc(
+            doctype="POS Invoice Submission Ledger",
+            name="ledger-cancelled-001",
+            client_request_id="cancelled-001",
+            company="Test Company",
+            pos_profile="Main POS",
+            document_type="Sales Invoice",
+            invoice_name=invoice_doc.name,
+            state=ledger_state,
+            request_data="{}",
+        )
+
+        def get_value(doctype, filters=None, fieldname=None, **kwargs):
+            if doctype == "POS Invoice Submission Ledger":
+                return ledger_doc and ledger_doc.name
+            if doctype == "Sales Invoice" and isinstance(filters, dict):
+                return invoice_doc.name if known_by_invoice else None
+            return 0
+
+        self.creation.frappe.db.get_value = get_value
+        self.creation.frappe.db.exists = (
+            lambda doctype, name: doctype == "Sales Invoice" and name == invoice_doc.name
+        )
+        self.creation.frappe.get_doc = lambda doctype, _name: (
+            ledger_doc if doctype == "POS Invoice Submission Ledger" else invoice_doc
+        )
+        self.creation.frappe.get_value = lambda *args, **kwargs: 0
+        self.creation.update_invoice = Mock(side_effect=AssertionError("a second invoice was made"))
+        self.addCleanup(
+            setattr,
+            self.creation,
+            "_get_or_create_submission_ledger",
+            self.creation._get_or_create_submission_ledger,
+        )
+        self.creation._get_or_create_submission_ledger = Mock(return_value=(None, False))
+        self.creation._validate_invoice_opening_shift = Mock(return_value=None)
+
+        return self.creation.submit_invoice(
+            json.dumps(
+                {
+                    "doctype": "Sales Invoice",
+                    "pos_profile": "Main POS",
+                    "company": "Test Company",
+                    "customer": "CUST-0001",
+                    "items": [],
+                    "payments": [],
+                    "posa_client_request_id": "cancelled-001",
+                }
+            ),
+            json.dumps({}),
+            submit_in_background=0,
+        )
+
+    def test_a_retry_of_a_cancelled_sale_never_makes_a_second_invoice(self):
+        for case in (
+            {"known_by_invoice": True, "ledger_state": None},
+            {"known_by_invoice": True, "ledger_state": "DRAFT_CREATED"},
+            {"known_by_invoice": True, "ledger_state": "FAILED"},
+            {"known_by_invoice": False, "ledger_state": "FAILED"},
+            {"known_by_invoice": True, "ledger_state": "POST_SUBMIT_DONE"},
+            {"known_by_invoice": False, "ledger_state": "POST_SUBMIT_DONE"},
+        ):
+            with self.subTest(**case):
+                result = self._retry_cancelled_sale(**case)
+
+                self.assertEqual(result["name"], "ACC-SINV-CANCELLED-0001")
+                self.assertEqual(result["docstatus"], 2)
+                self.assertTrue(result["replayed"])
+                self.assertIn("cancelled on the server", result["message"])
+                # The shift of the sale may be closed by now.
+                shift_check = self.creation._validate_invoice_opening_shift.call_args.kwargs
+                self.assertEqual(shift_check, {"allow_closed_replay": True, "required": False})
 
     def test_submit_retry_does_not_turn_failed_post_submit_ledger_into_success(self):
         ledger_doc = FakeDoc(

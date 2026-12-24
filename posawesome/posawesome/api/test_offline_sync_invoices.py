@@ -5,6 +5,7 @@ import sys
 import types
 import unittest
 from contextlib import contextmanager
+from unittest.mock import patch
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 _ORIGINAL_MODULES = dict(sys.modules)
@@ -76,6 +77,13 @@ def _install_stubs():
         yield data["_posa_shift_reassignment_audit"]
 
     creation_module.trusted_invoice_shift_reassignment = trusted_shift
+
+    pos_access_module = types.ModuleType("posawesome.posawesome.api.pos_access")
+    pos_access_module.get_authorized_pos_profile = lambda profile: {
+        "name": profile,
+        "company": "Test Company",
+    }
+    sys.modules["posawesome.posawesome.api.pos_access"] = pos_access_module
     sys.modules["posawesome.posawesome.api.invoice_processing.creation"] = creation_module
 
 
@@ -188,6 +196,32 @@ class TestOfflineSyncInvoices(unittest.TestCase):
                 "assigned_opening_shift": "POS-OPEN-CURRENT",
             },
         )
+
+    def test_find_invoice_outbox_entry_tells_what_the_server_has(self):
+        invoice = types.SimpleNamespace(
+            name="ACC-SINV-0001", doctype="POS Invoice", docstatus=1
+        )
+        lookups = []
+
+        def find(client_request_id, **scope):
+            lookups.append((client_request_id, scope))
+            return invoice if client_request_id == "sale-1" else None
+
+        with patch.object(
+            self.module, "find_invoice_by_client_request_id", find, create=True
+        ):
+            found = self.module.find_invoice_outbox_entry(" sale-1 ", "Main POS")
+            missing = self.module.find_invoice_outbox_entry("sale-2", "Main POS")
+
+        self.assertEqual(found["invoice"]["name"], "ACC-SINV-0001")
+        self.assertEqual(found["invoice"]["docstatus"], 1)
+        self.assertIsNone(missing["invoice"])
+        scope = {"pos_profile": "Main POS", "company": "Test Company"}
+        self.assertEqual(lookups, [("sale-1", scope), ("sale-2", scope)])
+
+    def test_find_invoice_outbox_entry_requires_a_request_id(self):
+        with self.assertRaisesRegex(Exception, "client_request_id is required"):
+            self.module.find_invoice_outbox_entry(" ", "Main POS")
 
     def test_repair_invoice_outbox_entry_delegates_to_submission_repair(self):
         response = self.module.repair_invoice_outbox_entry(

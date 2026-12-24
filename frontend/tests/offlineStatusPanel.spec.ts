@@ -189,6 +189,41 @@ describe("OfflineStatusPanel", () => {
 		);
 	});
 
+	it("says first that offline was chosen, even when a cache warning is active", () => {
+		const store = useOfflineSyncStore();
+		store.setSummary({ manualOffline: true, pendingInvoices: 2 });
+		store.setBootstrapWarning({
+			active: true,
+			title: "Cached prices are old.",
+			messages: [],
+		});
+
+		expect(store.summaryMessage).toContain("You chose to work offline");
+		expect(store.summaryMessage).toContain("2 sales");
+		expect(store.summaryMessage).toContain("Go Online");
+	});
+
+	it("says first how many sales are stored only on this till while the server does not answer", () => {
+		const store = useOfflineSyncStore();
+		store.setSummary({
+			networkOnline: true,
+			serverOnline: false,
+			pendingInvoices: 2,
+		});
+		store.setBootstrapWarning({
+			active: true,
+			title: "Cached prices are old.",
+			messages: [],
+		});
+
+		expect(store.connectivityLabel).toBe("Server not reachable");
+		expect(store.summaryMessage).toContain("2 sales");
+		expect(store.summaryMessage).toContain("only on this till");
+
+		store.setSummary({ serverOnline: true });
+		expect(store.summaryMessage).toBe("Cached prices are old.");
+	});
+
 	it("emits repair actions from the panel surface", async () => {
 		const store = useOfflineSyncStore();
 		store.setSummary({

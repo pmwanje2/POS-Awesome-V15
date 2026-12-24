@@ -62,6 +62,7 @@
 import { computed, ref, watch } from "vue";
 import { useUIStore } from "../../../stores/uiStore";
 import { useToastStore } from "../../../stores/toastStore";
+import { useEmployeeStore } from "../../../stores/employeeStore";
 import { useCashMovement } from "../../../composables/pos/cash/useCashMovement";
 import {
 	getPendingOfflineCashMovementCount,
@@ -76,6 +77,7 @@ const __ = window.__ || ((text: string, _args?: any[]) => text);
 
 const uiStore = useUIStore();
 const toastStore = useToastStore();
+const employeeStore = useEmployeeStore();
 
 const {
 	loading,
@@ -255,6 +257,15 @@ async function handleSyncOffline() {
 	try {
 		const result = await syncOfflineCashMovements();
 		refreshPendingOfflineCount();
+		if (result?.locked) {
+			employeeStore.lockTerminal();
+			toastStore.show({
+				title: __("Offline cash movements are not sent: the till is locked"),
+				detail: __("Enter the cashier PIN."),
+				color: "warning",
+			});
+			return;
+		}
 		if (result?.synced) {
 			toastStore.show({
 				title: __("Synced {0} offline cash movement(s).", [result.synced]),

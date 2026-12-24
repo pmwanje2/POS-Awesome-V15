@@ -7,7 +7,11 @@ from posawesome.posawesome.api.invoice_processing.creation import (
     submit_invoice,
     trusted_invoice_shift_reassignment,
 )
-from posawesome.posawesome.api.idempotency import normalize_invoice_request_identity
+from posawesome.posawesome.api.idempotency import (
+    find_invoice_by_client_request_id,
+    normalize_invoice_request_identity,
+)
+from posawesome.posawesome.api.pos_access import get_authorized_pos_profile
 
 
 def _ensure_dict(value):
@@ -60,6 +64,30 @@ def submit_invoice_outbox_entry(client_request_id, invoice, data=None):
         "ledger_state": (response or {}).get("ledger_state"),
         "replayed": bool((response or {}).get("replayed")),
         "idempotent": bool((response or {}).get("idempotent", True)),
+    }
+
+
+@frappe.whitelist()
+def find_invoice_outbox_entry(client_request_id, pos_profile=None):
+    """Tell whether the server has a sale. Changes nothing."""
+
+    client_request_id = (client_request_id or "").strip()
+    if not client_request_id:
+        frappe.throw("client_request_id is required")
+    profile_doc = get_authorized_pos_profile(pos_profile)
+    invoice = find_invoice_by_client_request_id(
+        client_request_id,
+        pos_profile=profile_doc.get("name"),
+        company=profile_doc.get("company"),
+    )
+    return {
+        "client_request_id": client_request_id,
+        "invoice": invoice
+        and {
+            "name": invoice.name,
+            "doctype": invoice.doctype,
+            "docstatus": invoice.docstatus,
+        },
     }
 
 

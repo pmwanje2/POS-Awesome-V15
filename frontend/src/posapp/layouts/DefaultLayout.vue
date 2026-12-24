@@ -28,7 +28,7 @@
 				@close-shift="handleCloseShift"
 				@print-last-invoice="handlePrintLastInvoice"
 				@share-last-invoice="handleShareLastInvoice"
-				@sync-invoices="handleSyncInvoices"
+				@sync-invoices="handleSyncInvoices({ requested: true })"
 				@toggle-offline="handleToggleOffline"
 				@retry-status="handleRetryStatus"
 				@refresh-offline-data="handleRefreshOfflineData"
@@ -39,6 +39,13 @@
 				@open-customer-display="handleOpenCustomerDisplay"
 				@refresh-cache-usage="handleRefreshCacheUsage"
 				@update-after-delete="handleUpdateAfterDelete"
+			/>
+			<ConnectionBanner
+				:network-online="networkOnline"
+				:server-online="serverOnline"
+				:server-connecting="serverConnecting"
+				:manual-offline="manualOffline"
+				:pending-invoices="pendingInvoicesCount"
 			/>
 			<v-snackbar
 				v-model="bootstrapSnackbarVisible"
@@ -84,6 +91,7 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch, getCurrentInstance } from "vue";
 // Note paths updated to be relative to layouts/ directory
 import Navbar from "../components/Navbar.vue";
+import ConnectionBanner from "../components/navbar/ConnectionBanner.vue";
 import ClosingDialog from "../components/pos/shell/ClosingDialog.vue";
 import AppLoadingOverlay from "../components/ui/LoadingOverlay.vue";
 import UpdatePrompt from "../components/ui/UpdatePrompt.vue";
@@ -98,6 +106,7 @@ import {
 	setSourceProgress,
 } from "../utils/loading.js";
 import { useCustomersStore } from "../stores/customersStore.js";
+import { useEmployeeStore } from "../stores/employeeStore";
 import { useSyncStore } from "../stores/syncStore.js";
 import { useToastStore } from "../stores/toastStore.js";
 import { useUIStore } from "../stores/uiStore.js";
@@ -126,6 +135,9 @@ import {
 	isManualOffline as getIsManualOffline,
 	syncOfflineInvoices,
 	getPendingOfflineInvoiceCount,
+	getStuckOfflineInvoiceCount,
+	getUndecidedOfflineInvoiceCount,
+	hasLeftoverSales,
 	getPendingOfflineCashMovementCount,
 	syncOfflineCashMovements,
 	isOffline,
@@ -221,6 +233,7 @@ const getScopeState =
 	typeof loadingApi?.getScopeState === "function" ? loadingApi.getScopeState : createFallbackLoadingScope;
 const { get_closing_data } = usePosShift();
 const syncStore = useSyncStore();
+const employeeStore = useEmployeeStore();
 const customersStore = useCustomersStore();
 const itemsStore = useItemsStore();
 const offlineSyncStore = useOfflineSyncStore();
@@ -272,10 +285,16 @@ const manualOffline = ref(false);
 const queueMetrics = useQueueMetrics({
 	getCacheUsageEstimate,
 	getPendingOfflineInvoiceCount,
+	getStuckOfflineInvoiceCount,
+	getUndecidedOfflineInvoiceCount,
 	getPendingOfflineCashMovementCount,
+	hasLeftoverSales,
 	syncOfflineInvoices,
 	syncOfflineCashMovements,
 	isOffline,
+	isManualOffline: getIsManualOffline,
+	isLocked: () => employeeStore.isLocked,
+	lockTerminal: () => employeeStore.lockTerminal(),
 	syncStore,
 	toastStore,
 	translate: __,
@@ -892,6 +911,14 @@ watch(
 );
 
 watch(
+	() => employeeStore.isLocked,
+	(isLocked) => {
+		// Nothing is sent while the till is locked.
+		if (!isLocked) void handleSyncInvoices();
+	},
+);
+
+watch(
 	customersLoaded,
 	(loaded) => {
 		if (loaded) {
@@ -931,6 +958,7 @@ onMounted(() => {
 	initializeData();
 	bootSync.start();
 	networkLifecycle.start();
+	queueMetrics.startRegularSync();
 	customerReadiness.start();
 	setupEventListeners();
 	handleRefreshCacheUsage();
@@ -946,6 +974,7 @@ onBeforeUnmount(() => {
 	}
 	bootSync.stop();
 	networkLifecycle.stop();
+	queueMetrics.stopRegularSync();
 	customerReadiness.stop();
 	if (eventBus) {
 		eventBus.off("data-loaded");
@@ -1134,8 +1163,8 @@ const handleShareLastInvoice = () => {
 	eventBus?.emit("share_last_invoice");
 };
 
-const handleSyncInvoices = async () => {
-	await syncQueues();
+const handleSyncInvoices = async (options) => {
+	await syncQueues(options);
 };
 
 const handleToggleOffline = () => {

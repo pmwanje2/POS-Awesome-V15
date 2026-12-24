@@ -6,6 +6,7 @@ import {
 	safeBulkPut,
 	startupInitPromise,
 } from "./db";
+import { isDeliveryProblem, pauseAfter } from "./serverErrors";
 import { markWriteQueueEntrySyncedByIdempotencyKey } from "./writeQueue";
 
 type AnyRecord = Record<string, any>;
@@ -36,6 +37,8 @@ export interface InvoiceOutboxEntry {
 }
 
 const TABLE = "invoice_outbox";
+/** Longer than the till waits for an answer, so a younger copy may still be on its way. */
+const ANSWER_DUE_MS = 2 * 60 * 1_000;
 const JOURNAL_PREFIX = "posa_invoice_intent_";
 const MAX_RETRY_COUNT = 5;
 const INITIAL_BACKOFF_MS = 5_000;
@@ -138,11 +141,14 @@ async function recoverInvoiceIntentJournal() {
 		}
 	}
 	for (const entry of entries) {
-		await enqueueInvoiceOutboxEntry(entry);
+		await enqueueInvoiceOutboxEntry(entry, { isNewAttempt: false });
 	}
 }
 
-export async function enqueueInvoiceOutboxEntry(entry: AnyRecord) {
+export async function enqueueInvoiceOutboxEntry(
+	entry: AnyRecord,
+	{ isNewAttempt = true } = {},
+) {
 	await ensureOutboxReady();
 	const cleanEntry = cloneSerializable(entry);
 	const clientRequestId = getClientRequestId(cleanEntry);
@@ -161,7 +167,7 @@ export async function enqueueInvoiceOutboxEntry(entry: AnyRecord) {
 				...existing,
 				invoice: cleanEntry.invoice,
 				data: cleanEntry.data || {},
-				updated_at: nowIso(),
+				updated_at: isNewAttempt ? nowIso() : existing.updated_at,
 			};
 			await table.put(refreshed);
 			return refreshed;
@@ -218,6 +224,26 @@ export async function removeInvoiceOutboxEntry(clientRequestId: string) {
 	return deleted;
 }
 
+/**
+ * Copies of online sales whose answer never came. A young copy is left alone, because
+ * this or another tab may still be sending the sale.
+ */
+export async function getLeftoverInvoiceCopies() {
+	await ensureOutboxReady();
+	const rows = (await db
+		.table(TABLE)
+		.orderBy("created_at")
+		.toArray()) as InvoiceOutboxEntry[];
+	return rows.filter(
+		(row) =>
+			row.status !== "acknowledged" &&
+			!(
+				Math.abs(Date.now() - Date.parse(row.updated_at)) <
+				ANSWER_DUE_MS
+			),
+	);
+}
+
 function shouldAttempt(row: InvoiceOutboxEntry) {
 	if (TERMINAL_STATUSES.has(row.status)) return false;
 	if (!row.next_retry_at) return true;
@@ -256,6 +282,17 @@ function markOutboxFailed(
 	row: InvoiceOutboxEntry,
 	error: unknown,
 ): InvoiceOutboxEntry {
+	if (isDeliveryProblem(error)) {
+		const pausedUntil = pauseAfter(error);
+		return {
+			...row,
+			status: "pending",
+			updated_at: nowIso(),
+			next_retry_at: pausedUntil,
+			nextAttemptAt: pausedUntil,
+			last_error: toErrorMessage(error),
+		};
+	}
 	const retryCount = Number(row.retry_count || 0) + 1;
 	const status: InvoiceOutboxStatus =
 		retryCount >= MAX_RETRY_COUNT ? "dead_letter" : "retrying";
@@ -305,7 +342,10 @@ export async function syncInvoiceOutboxResource(
 				"posawesome.posawesome.api.offline_sync.invoices.submit_invoice_outbox_entry",
 				{
 					client_request_id: claimed.client_request_id,
-					invoice: claimed.invoice,
+					invoice: {
+						...claimed.invoice,
+						_posa_offline_created_at: claimed.created_at,
+					},
 					data: claimed.data,
 				},
 			);

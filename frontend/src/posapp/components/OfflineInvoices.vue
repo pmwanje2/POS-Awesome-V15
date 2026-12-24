@@ -84,7 +84,76 @@
 
 						<!-- Enhanced Invoices Table -->
 						<div v-else class="table-container">
-							<div class="table-header mb-4">
+							<div v-for="list in stoppedSales" :key="list.name" class="stuck-sales mb-6">
+								<h4 class="text-h6 text-error mb-1">{{ list.title }}</h4>
+								<p class="text-body-2 mb-3">{{ list.text }}</p>
+								<div
+									v-for="sale in list.sales"
+									:key="sale.queue_id"
+									class="stuck-sale"
+									:data-test="`${list.name}-sale`"
+								>
+									<div class="stuck-sale__text">
+										<div class="font-weight-medium">
+											{{ sale.invoice.customer_name || sale.invoice.customer }},
+											{{ saleTime(sale) }}, {{ currencySymbol(sale.invoice.currency) }}
+											{{
+												formatCurrency(
+													sale.invoice.grand_total || sale.invoice.rounded_total,
+												)
+											}}
+										</div>
+										<div class="text-body-2">{{ saleItems(sale) }}</div>
+										<div v-if="!canBeSent(sale)" class="text-body-2">
+											{{ __("This is not a sale. Enter it again if it is missing:") }}
+											{{ sale.invoice.doctype }}
+										</div>
+										<div v-if="sale.server_draft" class="text-caption">
+											{{ __("Saved, not completed") }}: {{ sale.server_draft }}
+										</div>
+										<div class="text-error">{{ sale.last_error }}</div>
+									</div>
+									<template v-if="confirming === sale.queue_id">
+										<span class="text-body-2">
+											{{ __("Is it in the system? The till will not send it.") }}
+										</span>
+										<v-btn
+											color="error"
+											data-test="confirm-entered"
+											:disabled="busy"
+											@click="markEntered(sale)"
+										>
+											{{ __("Yes, already entered") }}
+										</v-btn>
+										<v-btn variant="text" data-test="back" @click="confirming = null">
+											{{ __("Back") }}
+										</v-btn>
+									</template>
+									<template v-else>
+										<v-btn
+											v-if="canBeSent(sale)"
+											color="primary"
+											:prepend-icon="list.icon"
+											:data-test="list.action"
+											:disabled="busy"
+											@click="send(sale)"
+										>
+											{{ list.actionLabel }}
+										</v-btn>
+										<v-btn
+											v-if="list.canBeEntered"
+											variant="outlined"
+											data-test="already-entered"
+											:disabled="busy"
+											@click="confirming = sale.queue_id"
+										>
+											{{ __("Already entered") }}
+										</v-btn>
+									</template>
+								</div>
+							</div>
+
+							<div v-if="waitingSales.length" class="table-header mb-4">
 								<h4 class="text-h6 text-grey-darken-2 mb-1">{{ __("Pending Invoices") }}</h4>
 								<p class="text-body-2 text-grey">
 									{{ __("These invoices will be synced when connection is restored") }}
@@ -92,8 +161,9 @@
 							</div>
 
 							<v-data-table
+								v-if="waitingSales.length"
 								:headers="headers"
-								:items="invoices"
+								:items="waitingSales"
 								class="elevation-0 rounded-lg white-table"
 								:items-per-page="15"
 								:items-per-page-options="[15, 25, 50]"
@@ -133,22 +203,14 @@
 									</div>
 								</template>
 
-								<template #item.actions="{ index }">
-									<v-btn
-										v-if="posProfile.posa_allow_delete_offline_invoice"
-										icon
-										color="error"
-										size="small"
-										variant="text"
-										@click="removeInvoice(index)"
-										class="delete-btn"
-										:aria-label="__('Delete offline invoice')"
-									>
-										<v-icon size="18">mdi-delete-outline</v-icon>
-										<v-tooltip activator="parent" location="top">
-											{{ __("Delete Invoice") }}
-										</v-tooltip>
-									</v-btn>
+								<template #item.status="{ item }">
+									<div class="font-weight-medium">{{ statusLabel(item) }}</div>
+									<div v-if="item.server_draft" class="text-caption">
+										{{ item.server_draft }}
+									</div>
+									<div v-if="item.last_error" class="text-caption text-error">
+										{{ item.last_error }}
+									</div>
 								</template>
 							</v-data-table>
 						</div>
@@ -196,9 +258,14 @@
 </template>
 
 <script setup>
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { formatUtils } from "../format";
-import { getOfflineInvoices, deleteOfflineInvoice, getPendingOfflineInvoiceCount } from "../../offline/index";
+import {
+	getOfflineInvoices,
+	getPendingOfflineInvoiceCount,
+	markOfflineInvoiceEntered,
+	retryOfflineInvoice,
+} from "../../offline/index";
 
 defineOptions({
 	name: "OfflineInvoicesDialog",
@@ -214,6 +281,10 @@ const props = defineProps({
 		type: Number,
 		default: 0,
 	},
+	syncTotals: {
+		type: Object,
+		default: () => ({}),
+	},
 });
 
 const emit = defineEmits(["update:modelValue", "deleted", "sync-all"]);
@@ -223,31 +294,63 @@ const currency_precision = ref(2);
 
 const dialog = ref(props.modelValue);
 const invoices = ref([]);
+const busy = ref(false);
+/** The sale for which the cashier is asked once more. */
+const confirming = ref(null);
+const stoppedSales = computed(() => {
+	const stopped = invoices.value.filter((entry) => entry.status === "dead_letter");
+	return [
+		{
+			name: "undecided",
+			title: __("Please decide about these sales"),
+			text: __(
+				"The till does not know whether these sales are in the system already. Somebody may have entered them by hand. Check first, then choose for each sale.",
+			),
+			sales: stopped.filter((entry) => entry.needs_decision),
+			action: "send",
+			actionLabel: __("Send"),
+			icon: "mdi-send",
+			canBeEntered: true,
+		},
+		{
+			name: "stuck",
+			title: __("No longer sent automatically"),
+			text: __(
+				'The server refused these sales five times. Solve the cause, then choose "Try again". Do not ring them up again.',
+			),
+			sales: stopped.filter((entry) => !entry.needs_decision),
+			action: "try-again",
+			actionLabel: __("Try again"),
+			icon: "mdi-refresh",
+			canBeEntered: Boolean(props.posProfile.posa_allow_delete_offline_invoice),
+		},
+	].filter((list) => list.sales.length);
+});
+const waitingSales = computed(() => invoices.value.filter((entry) => entry.status !== "dead_letter"));
 const headers = [
 	{
 		title: __("Customer"),
 		value: "customer",
 		align: "start",
-		width: "35%",
+		width: "25%",
 	},
 	{
 		title: __("Date"),
 		value: "posting_date",
 		align: "center",
-		width: "20%",
+		width: "15%",
 	},
 	{
 		title: __("Amount"),
 		value: "grand_total",
 		align: "end",
-		width: "25%",
+		width: "20%",
 	},
 	{
-		title: __("Actions"),
-		value: "actions",
-		align: "center",
-		width: "20%",
-		sortable: false,
+		title: __("Status"),
+		value: "status",
+		align: "start",
+		width: "40%",
 	},
 ];
 
@@ -265,8 +368,9 @@ watch(dialog, (val) => {
 	emit("update:modelValue", val);
 });
 
+// A refused sale changes its status, but not the number of waiting sales.
 watch(
-	() => props.pendingCount,
+	() => [props.pendingCount, props.syncTotals],
 	() => {
 		if (dialog.value) {
 			loadInvoices();
@@ -300,18 +404,44 @@ function currencySymbol(currency) {
 	return get_currency_symbol?.(currency);
 }
 
+function saleTime(sale) {
+	return sale.created_at ? new Date(sale.created_at).toLocaleString() : sale.invoice.posting_date;
+}
+
+function saleItems(sale) {
+	return (sale.invoice.items || [])
+		.map((item) => `${item.qty} x ${item.item_name || item.item_code}`)
+		.join(", ");
+}
+
+/** Orders and quotations of older versions must not become a sale. */
+function canBeSent(sale) {
+	return ["Sales Invoice", "POS Invoice"].includes(sale.invoice.doctype || "Sales Invoice");
+}
+
+function statusLabel(entry) {
+	if (entry.server_draft) return __("Saved, not completed");
+	return entry.last_error ? __("Not sent yet") : __("Waiting");
+}
+
 function loadInvoices() {
 	invoices.value = getOfflineInvoices();
 }
 
-async function removeInvoice(index) {
-	if (!props.posProfile.posa_allow_delete_offline_invoice) {
-		return;
+async function decide(change, event) {
+	busy.value = true;
+	try {
+		await change();
+		confirming.value = null;
+		loadInvoices();
+		emit(event, getPendingOfflineInvoiceCount());
+	} finally {
+		busy.value = false;
 	}
-	await deleteOfflineInvoice(index);
-	loadInvoices();
-	emit("deleted", getPendingOfflineInvoiceCount());
 }
+
+const send = (sale) => decide(() => retryOfflineInvoice(sale.queue_id), "sync-all");
+const markEntered = (sale) => decide(() => markOfflineInvoiceEntered(sale.queue_id), "deleted");
 </script>
 
 <style>
@@ -568,6 +698,23 @@ async function removeInvoice(index) {
 	background: var(--pos-card-bg);
 }
 
+.stuck-sale {
+	display: flex;
+	align-items: center;
+	gap: 16px;
+	padding: 12px 16px;
+	margin-bottom: 8px;
+	border: 1px solid var(--pos-border);
+	border-left: 4px solid #b71c1c;
+	border-radius: var(--border-radius-sm);
+}
+
+.stuck-sale__text {
+	flex: 1;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
 .table-header {
 	padding: 0 var(--dynamic-xs);
 	color: var(--pos-text-secondary);
@@ -623,16 +770,6 @@ async function removeInvoice(index) {
 .date-chip {
 	border-radius: var(--border-radius-sm);
 	font-weight: 500;
-}
-
-.delete-btn {
-	border-radius: var(--border-radius-sm);
-	transition: all 0.2s ease;
-}
-
-.delete-btn:hover {
-	background-color: rgba(244, 67, 54, 0.08);
-	transform: scale(1.05);
 }
 
 .close-btn {

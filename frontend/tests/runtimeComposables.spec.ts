@@ -241,6 +241,71 @@ describe("runtime composable lifecycle ownership", () => {
 		});
 	});
 
+	it.each([
+		[0, 45_000],
+		[0.999, 75_000],
+	])(
+		"spreads the regular sync of many tills (random %s)",
+		(random, delay) => {
+			vi.useFakeTimers();
+			vi.spyOn(Math, "random").mockReturnValue(random);
+			const syncOfflineInvoices = vi.fn(async () => ({}));
+			const metrics = useQueueMetrics({
+				getCacheUsageEstimate: vi.fn(async () => ({})),
+				getPendingOfflineInvoiceCount: () => 1,
+				syncOfflineInvoices,
+			});
+
+			metrics.startRegularSync();
+			metrics.startRegularSync();
+			vi.advanceTimersByTime(delay - 100);
+			expect(syncOfflineInvoices).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(200);
+			expect(syncOfflineInvoices).toHaveBeenCalledTimes(1);
+
+			metrics.stopRegularSync();
+			vi.advanceTimersByTime(10 * delay);
+			expect(syncOfflineInvoices).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("goes on with the regular sync after one failed", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const syncOfflineInvoices = vi.fn(async () => {
+			throw new Error("The database of the browser is closed");
+		});
+		const metrics = useQueueMetrics({
+			getCacheUsageEstimate: vi.fn(async () => ({})),
+			getPendingOfflineInvoiceCount: () => 1,
+			syncOfflineInvoices,
+		});
+
+		metrics.startRegularSync();
+		await vi.advanceTimersByTimeAsync(5 * 60_000);
+		metrics.stopRegularSync();
+
+		expect(syncOfflineInvoices.mock.calls.length).toBeGreaterThan(2);
+	});
+
+	it("does not start a regular sync for sales that wait for the cashier", async () => {
+		vi.useFakeTimers();
+		const syncOfflineInvoices = vi.fn(async () => ({}));
+		const metrics = useQueueMetrics({
+			getCacheUsageEstimate: vi.fn(async () => ({})),
+			getPendingOfflineInvoiceCount: () => 3,
+			getStuckOfflineInvoiceCount: () => 1,
+			getUndecidedOfflineInvoiceCount: () => 2,
+			syncOfflineInvoices,
+		});
+
+		metrics.startRegularSync();
+		await vi.advanceTimersByTimeAsync(5 * 60_000);
+		metrics.stopRegularSync();
+
+		expect(syncOfflineInvoices).not.toHaveBeenCalled();
+	});
+
 	it("starts and stops boot sync timer ownership once", () => {
 		const runtime = {
 			startTimerSync: vi.fn(),

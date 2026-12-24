@@ -999,8 +999,8 @@ export default {
 	--counter-rugged-surface: var(--pos-card-bg);
 	--counter-rugged-muted: var(--pos-surface-muted);
 	padding: 0;
-	height: calc(100vh - 64px);
-	height: calc(100dvh - 64px);
+	height: calc(100vh - 64px - var(--connection-banner-height, 0px));
+	height: calc(100dvh - 64px - var(--connection-banner-height, 0px));
 	min-height: 0;
 	overflow: hidden;
 }

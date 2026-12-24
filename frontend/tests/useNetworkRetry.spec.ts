@@ -9,8 +9,13 @@ vi.mock("../src/offline/index", () => ({
 import {
 	checkNetworkConnectivity,
 	manualNetworkRetry,
-	resolvesAnyTrue,
 } from "../src/posapp/composables/core/useNetwork";
+
+const PONG = {
+	status: 200,
+	ok: true,
+	json: async () => ({ message: "pong" }),
+};
 
 describe("manual network retry", () => {
 	beforeEach(() => {
@@ -64,10 +69,7 @@ describe("manual network retry", () => {
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(() =>
-				Promise.resolve({
-					status: 200,
-					ok: true,
-				}),
+				Promise.resolve(PONG),
 			),
 		);
 
@@ -93,7 +95,7 @@ describe("manual network retry", () => {
 			vi.fn((input: RequestInfo | URL) =>
 				String(input).includes("google.com")
 					? Promise.reject(new Error("internet unavailable"))
-					: Promise.resolve({ status: 200, ok: true }),
+					: Promise.resolve(PONG),
 			),
 		);
 		const vm: any = {
@@ -124,7 +126,7 @@ describe("manual network retry", () => {
 		});
 		vi.stubGlobal(
 			"fetch",
-			vi.fn(() => Promise.resolve({ status: 200, ok: true })),
+			vi.fn(() => Promise.resolve(PONG)),
 		);
 		const vm: any = {
 			networkOnline: false,
@@ -142,15 +144,5 @@ describe("manual network retry", () => {
 				Object.defineProperty(AbortSignal, "timeout", timeoutDescriptor);
 			}
 		}
-	});
-
-	it("treats one successful LAN probe as connected even when another returns false", async () => {
-		await expect(
-			resolvesAnyTrue([
-				Promise.resolve(false),
-				Promise.resolve(true),
-				Promise.reject(new Error("unreachable")),
-			]),
-		).resolves.toBe(true);
 	});
 });

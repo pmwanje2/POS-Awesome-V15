@@ -5,10 +5,16 @@ import {
 	enqueueInvoiceOutboxEntry,
 	saveOfflineInvoice,
 	isOffline,
+	keepUnansweredInvoice,
+	markOfflineInvoiceSubmitted,
 	persistInvoiceIntentJournal,
 	removeInvoiceOutboxEntry,
 	updateLocalStock,
 } from "../../../../offline/index";
+import {
+	hasNoAnswer,
+	hasServerTrouble,
+} from "../../../../offline/serverErrors";
 import {
 	ensureInvoiceClientRequestId,
 	ensureInvoiceSubmissionIdentity,
@@ -68,6 +74,8 @@ export interface SubmissionCallbacks {
 			doctype?: string;
 			waitForPostSubmitPayments?: boolean;
 			waitForInvoiceProcessing?: boolean;
+			/** The sale is saved on this till only. */
+			offline?: boolean;
 		},
 	) => void;
 	onFinishNavigation?: (_success: boolean) => void;
@@ -249,12 +257,32 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 		return exc.envelope.error.code || null;
 	};
 
+	/** The sale may or may not have reached the server. */
+	const gotNoAnswer = (exc: any): boolean => {
+		if (!isApiEnvelopeError(exc) || exc.envelope.ok)
+			return hasNoAnswer(exc);
+		const { code, status } = exc.envelope.error;
+		return (
+			["TIMEOUT", "TRANSPORT_ERROR"].includes(code) ||
+			hasNoAnswer({ status })
+		);
+	};
+
+	/** The answer was an error, but the server may have the sale all the same. */
+	const mayBeOnServer = (exc: any): boolean =>
+		hasServerTrouble(
+			isApiEnvelopeError(exc) && !exc.envelope.ok
+				? exc.envelope.error
+				: exc,
+		);
+
 	const TERMINAL_UNLOCK_CANCELLED = Symbol("terminal-unlock-cancelled");
 	const submitAfterTerminalUnlock = async (
 		data: any,
 		submissionDoc: any,
 		type: string,
 		profile: any,
+		beforeNextTry: () => Promise<unknown>,
 	) => {
 		while (true) {
 			try {
@@ -290,6 +318,7 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				if (!unlocked) {
 					return TERMINAL_UNLOCK_CANCELLED;
 				}
+				await beforeNextTry();
 			}
 		}
 	};
@@ -1116,7 +1145,17 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				pChange > 0 ||
 				cChange > 0);
 
-		if (isOffline()) {
+		const finishOnThisTill = (message: Record<string, string>) => {
+			stores?.syncStore?.updatePendingCount();
+			stores?.toastStore?.show({ color: "warning", ...message });
+			if (print && onPrint) onPrint(doc, { offline: true });
+			stores?.customersStore?.setSelectedCustomer?.(
+				profile?.customer || null,
+			);
+			if (onFinishNavigation) onFinishNavigation(true);
+			return { offline: true };
+		};
+		const saveOnThisTill = async () => {
 			if (isExchangeSubmission) {
 				throw new Error(
 					__("Item exchanges require an online connection"),
@@ -1129,25 +1168,6 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 			}
 			try {
 				await saveOfflineInvoice({ data, invoice: submissionDoc });
-				stores?.syncStore?.updatePendingCount();
-				stores?.toastStore?.show({
-					title: __("Invoice saved offline"),
-					color: "warning",
-				});
-
-				if (print && onPrint) {
-					onPrint(doc);
-				}
-
-				if (stores?.customersStore?.setSelectedCustomer) {
-					stores.customersStore.setSelectedCustomer(
-						profile?.customer || null,
-					);
-				}
-
-				if (onFinishNavigation) onFinishNavigation(true);
-
-				return { offline: true };
 			} catch (error: any) {
 				const errorMsg = error.message || __("Unknown error");
 				stores?.toastStore?.show({
@@ -1156,21 +1176,54 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				});
 				throw error;
 			}
-		}
+			return finishOnThisTill({ title: __("Invoice saved offline") });
+		};
+
+		if (isOffline()) return saveOnThisTill();
+
+		// Only a sale can wait on this till and be sent later.
+		const intent =
+			!isExchangeSubmission &&
+			["Sales Invoice", "POS Invoice"].includes(
+				resolvePosDocumentDoctype({
+					invoiceType: type,
+					posProfile: profile,
+				}),
+			)
+				? { data, invoice: submissionDoc }
+				: null;
+		let intentSaved: Promise<unknown> | null = null;
+		/** The time of the copy tells the other tabs that this sale is on its way. */
+		const saveIntent = () => {
+			if (!intent) return null;
+			persistInvoiceIntentJournal(intent);
+			return enqueueInvoiceOutboxEntry(intent).catch((error) => {
+				console.warn(
+					"Invoice intent remains in the synchronous recovery journal",
+					error,
+				);
+			});
+		};
+		/** The copy is only for the time without an answer. */
+		const forgetIntent = async () => {
+			if (!intentSaved) return;
+			await intentSaved;
+			await removeInvoiceOutboxEntry(
+				submissionDoc.posa_client_request_id,
+			).catch((error) => {
+				console.warn("The copy of an answered sale remains", error);
+			});
+		};
 
 		// Online Submission
 		try {
-			await validateStockBeforeOnlineSubmission(doc, profile, type);
-			const intent = { data, invoice: submissionDoc };
-			if (!isExchangeSubmission) persistInvoiceIntentJournal(intent);
-			const outboxPersistPromise = isExchangeSubmission
-				? Promise.resolve()
-				: enqueueInvoiceOutboxEntry(intent).catch((error) => {
-						console.warn(
-							"Invoice intent remains in the synchronous recovery journal",
-							error,
-						);
-					});
+			try {
+				await validateStockBeforeOnlineSubmission(doc, profile, type);
+			} catch (error) {
+				if (intent && gotNoAnswer(error)) return await saveOnThisTill();
+				throw error;
+			}
+			intentSaved = saveIntent();
 			if (typeof window !== "undefined") {
 				window.dispatchEvent(
 					new CustomEvent("posa:invoice-submit-dispatched", {
@@ -1186,15 +1239,14 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				submissionDoc,
 				type,
 				profile,
+				async () => await saveIntent(),
 			);
 			if (submissionResult === TERMINAL_UNLOCK_CANCELLED) {
-				await outboxPersistPromise;
-				await removeInvoiceOutboxEntry(
-					submissionDoc.posa_client_request_id,
-				);
+				await forgetIntent();
 				return { cancelled: true, reason: "terminal_locked" };
 			}
 			const message = unwrapApiResult(submissionResult);
+			void forgetIntent();
 
 			const r = { message };
 
@@ -1229,18 +1281,6 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				docstatus === 1 ||
 				status === 1 ||
 				(docstatus === undefined && status === undefined);
-			if (wasSubmitted && !isExchangeSubmission) {
-				void outboxPersistPromise.then(() =>
-					removeInvoiceOutboxEntry(
-						submissionDoc.posa_client_request_id,
-					).catch((error) => {
-						console.warn(
-							"Submitted invoice remains in the durable outbox for idempotent reconciliation",
-							error,
-						);
-					}),
-				);
-			}
 			const waitForInvoiceProcessing =
 				!isExchangeSubmission &&
 				Boolean(profile?.posa_allow_submissions_in_background_job) &&
@@ -1336,6 +1376,15 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 			}
 
 			// Success
+			if (intent) {
+				void markOfflineInvoiceSubmitted(
+					submissionDoc.posa_client_request_id,
+				)
+					.then(() => stores?.syncStore?.updatePendingCount?.())
+					.catch((error) => {
+						console.warn("A submitted sale still waits", error);
+					});
+			}
 			if (
 				print &&
 				onPrint &&
@@ -1514,12 +1563,25 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 			});
 			const errorMsg = extractSubmissionErrorMessage(exc);
 
+			if (intent && intentSaved && gotNoAnswer(exc)) {
+				await intentSaved;
+				await keepUnansweredInvoice(intent);
+				return finishOnThisTill({
+					title: __(
+						"The server did not answer. The sale is saved on this till",
+					),
+					detail: __(
+						"The till sends it by itself. Do not ring it up again.",
+					),
+				});
+			}
+			// The sync asks the server about the copy later. Until then the cashier can
+			// send the same sale again.
+			if (!mayBeOnServer(exc)) await forgetIntent();
+
 			if (errorCode === "TIMESTAMP_MISMATCH") {
 				const submittedStatus = await fetchSubmittedDocstatus(doc);
 				if (submittedStatus === 1) {
-					await removeInvoiceOutboxEntry(
-						submissionDoc.posa_client_request_id,
-					).catch(() => 0);
 					stores?.toastStore?.show({
 						title: __("Invoice {0} was already submitted", [
 							doc?.name || "",
@@ -1561,22 +1623,27 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				}
 			}
 
-			if (errorCode === "RETURN_PAYMENT_AMOUNT_SIGN") {
+			const canCorrectReturn =
+				doc.is_return &&
+				doc.payments?.some(
+					(payment: any) =>
+						payment.amount > 0 || payment.base_amount > 0,
+				);
+			if (
+				errorCode === "RETURN_PAYMENT_AMOUNT_SIGN" &&
+				canCorrectReturn
+			) {
 				stores?.toastStore?.show({
 					title: __("Fixing payment amounts for return invoice..."),
 					color: "warning",
 				});
 
-				if (doc.payments) {
-					doc.payments.forEach((payment: any) => {
-						if (payment.amount > 0)
-							payment.amount = -Math.abs(payment.amount);
-						if (payment.base_amount > 0)
-							payment.base_amount = -Math.abs(
-								payment.base_amount,
-							);
-					});
-				}
+				doc.payments.forEach((payment: any) => {
+					if (payment.amount > 0)
+						payment.amount = -Math.abs(payment.amount);
+					if (payment.base_amount > 0)
+						payment.base_amount = -Math.abs(payment.base_amount);
+				});
 				// Retry
 				console.log("Retrying submission with fixed payment amounts");
 				return new Promise((resolve) =>
@@ -1590,22 +1657,6 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 			stores?.toastStore?.show(
 				buildSubmissionFailureToast(exc, errorMsg),
 			);
-
-			if (
-				!isExchangeSubmission &&
-				profile?.posa_allow_submissions_in_background_job
-			) {
-				if (onFinishNavigation) onFinishNavigation(true);
-				if (onScheduleBackgroundCheck) {
-					onScheduleBackgroundCheck({
-						name: doc?.name,
-						doctype: doc?.doctype,
-						print,
-						waitForPostSubmitPayments: false,
-						waitForInvoiceProcessing: true,
-					});
-				}
-			}
 
 			throw exc;
 		}

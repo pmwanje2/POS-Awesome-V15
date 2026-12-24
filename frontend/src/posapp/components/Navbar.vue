@@ -26,6 +26,8 @@
 						:server-online="serverOnline"
 						:server-connecting="serverConnecting"
 						:is-ip-host="isIpHost"
+						:manual-offline="manualOffline"
+						:pending-invoices="pendingInvoices"
 						:bootstrap-warning-active="bootstrapWarningActive"
 						:bootstrap-warning-tooltip="bootstrapWarningTooltip"
 						@toggle-panel="toggleOfflineStatusPanel"
@@ -128,6 +130,7 @@
 			v-model="showOfflineInvoices"
 			:pos-profile="posProfile"
 			:pending-count="pendingInvoices"
+			:sync-totals="syncTotals"
 			@deleted="updateAfterDelete"
 			@sync-all="syncPendingInvoices"
 		/>
@@ -168,7 +171,7 @@ import OfflineInvoices from "./OfflineInvoices.vue";
 import EmployeeSwitchDialog from "./pos/employee/EmployeeSwitchDialog.vue";
 import posLogo from "./pos/pos.png";
 import { POS_BRAND_NAME } from "../config/branding";
-import { forceClearAllCache } from "../../offline/index";
+import { clearCacheKeepingWaitingWork } from "../../offline/index";
 import { clearAllCaches } from "../../utils/clearAllCaches";
 import { isOffline } from "../../offline/index";
 import { useRtl } from "../composables/core/useRtl";
@@ -994,7 +997,7 @@ export default {
 				});
 				return;
 			}
-			let shouldReload = false;
+			let reloadDelay = 0;
 			try {
 				this.clearingCache = true;
 				this.toastStore.show({
@@ -1005,29 +1008,45 @@ export default {
 				if (typeof localStorage !== "undefined") {
 					westernPref = localStorage.getItem("use_western_numerals");
 				}
+				let keptWork = "";
 				try {
-					await forceClearAllCache();
-					await clearAllCaches({ confirmBeforeClear: false });
+					keptWork = await clearCacheKeepingWaitingWork();
+					await clearAllCaches({
+						confirmBeforeClear: false,
+						skipStorage: keptWork ? ["indexedDB", "localStorage"] : [],
+					});
 				} finally {
 					if (westernPref !== null && typeof localStorage !== "undefined") {
 						localStorage.setItem("use_western_numerals", westernPref);
 					}
 				}
-				this.toastStore.show({
-					color: "success",
-					title: this.__("Cache cleared successfully"),
-				});
-				shouldReload = true;
+				this.toastStore.show(
+					keptWork
+						? {
+								color: "warning",
+								title: this.__("Cache cleared, unsent work was kept"),
+								detail: keptWork,
+								timeout: 8000,
+							}
+						: {
+								color: "success",
+								title: this.__("Cache cleared successfully"),
+							},
+				);
+				// Leave time to read what was kept.
+				reloadDelay = keptWork ? 8000 : 1000;
 			} catch (e) {
 				console.error("Failed to clear cache", e);
 				this.toastStore.show({
 					color: "error",
 					title: this.__("Failed to clear cache"),
+					detail: e instanceof Error ? e.message : String(e),
+					timeout: 15000,
 				});
 			} finally {
 				this.clearingCache = false;
-				if (shouldReload) {
-					setTimeout(() => location.reload(), 1000);
+				if (reloadDelay) {
+					setTimeout(() => location.reload(), reloadDelay);
 				}
 			}
 		},

@@ -9,7 +9,10 @@ import {
 	syncPricingRulesResource,
 	syncStockResource,
 } from "./adapters";
-import { syncInvoiceOutboxResource } from "../invoiceOutbox";
+import {
+	shouldWriteInvoiceOutbox,
+	syncInvoiceOutboxResource,
+} from "../invoiceOutbox";
 import type { SyncScopedProfile } from "./adapters/common";
 import type {
 	SyncResourceDefinition,
@@ -265,6 +268,9 @@ async function runSupportedOfflineSyncResourceOnce({
 					),
 			});
 		case "invoice_outbox":
+			// Without the outbox modes this table only holds copies of online
+			// sales. Those are never sent without a decision.
+			if (!shouldWriteInvoiceOutbox()) return { status: "idle" };
 			return syncInvoiceOutboxResource(callOfflineSyncMethod);
 		default:
 			return {

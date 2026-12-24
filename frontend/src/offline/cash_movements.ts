@@ -1,4 +1,5 @@
 import { isOffline } from "./db";
+import { isTerminalLocked } from "./serverErrors";
 import {
 	claimRetryableQueueEntries,
 	clearWriteQueueEntries,
@@ -8,7 +9,9 @@ import {
 	getQueuedPayloadSnapshots,
 	markWriteQueueEntryFailed,
 	markWriteQueueEntrySynced,
+	stopsTheSync,
 	type OfflineEntityType,
+	type QueueSyncResult,
 } from "./writeQueue";
 
 type AnyRecord = Record<string, any>;
@@ -69,7 +72,7 @@ function resolveArgs(entry: AnyRecord) {
 	};
 }
 
-export async function syncOfflineCashMovements() {
+export async function syncOfflineCashMovements(): Promise<QueueSyncResult> {
 	const queue = getOfflineCashMovements();
 	if (!queue.length) {
 		return { pending: 0, synced: 0 };
@@ -84,8 +87,9 @@ export async function syncOfflineCashMovements() {
 	}
 
 	let synced = 0;
+	let locked: true | undefined;
 
-	for (const entry of claimedEntries) {
+	for (const [index, entry] of claimedEntries.entries()) {
 		try {
 			await frappe.call({
 				method: resolveMethod(entry.payload),
@@ -105,8 +109,13 @@ export async function syncOfflineCashMovements() {
 				error,
 				entry.last_attempt_at,
 			);
+			const unsent = claimedEntries.slice(index + 1);
+			if (await stopsTheSync(CASH_MOVEMENT_ENTITY, error, unsent)) {
+				locked = isTerminalLocked(error) || undefined;
+				break;
+			}
 		}
 	}
 
-	return { pending: getPendingOfflineCashMovementCount(), synced };
+	return { pending: getPendingOfflineCashMovementCount(), synced, locked };
 }

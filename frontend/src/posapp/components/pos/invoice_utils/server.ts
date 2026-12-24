@@ -1,4 +1,5 @@
 import { isOffline } from "../../../../offline/index";
+import { isTerminalLocked } from "../../../../offline/serverErrors";
 import { _logPriceListDebug, _buildPriceListSnapshot } from "./currency";
 import {
 	_normalizeReturnDocTotals,
@@ -98,27 +99,14 @@ const extractServerErrorMessage = (context: any, error: any) => {
 	return __("Error processing invoice");
 };
 
-const isTerminalLockedMessage = (message: unknown) => {
-	const normalized = String(message || "").toLowerCase();
-	return (
-		normalized.includes("pos terminal is locked") ||
-		normalized.includes("terminal is locked. verify a cashier pin")
-	);
-};
-
-const isTerminalLockedError = (error: any, errorMessage: string) => {
-	const candidates = [
-		errorMessage,
-		error?.message,
-		error?._server_messages,
-		error?.responseJSON?.message,
-		error?.responseJSON?._server_messages,
-		error?.xhr?.responseJSON?.message,
-		error?.xhr?.responseJSON?._server_messages,
-	];
-
-	return candidates.some(isTerminalLockedMessage);
-};
+const isTerminalLockedError = (error: any, errorMessage: string) =>
+	[
+		{ message: errorMessage },
+		error,
+		error?.responseJSON,
+		error?.xhr,
+		error?.xhr?.responseJSON,
+	].some(isTerminalLocked);
 
 const retryAfterTerminalUnlock = async (
 	context: any,

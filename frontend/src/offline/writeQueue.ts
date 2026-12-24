@@ -3,6 +3,7 @@ import {
 	ensureOfflineInvoiceRequest,
 	ensurePaymentClientRequestId,
 } from "./idempotency";
+import { getServerReason, isDeliveryProblem, pauseAfter } from "./serverErrors";
 
 type AnyRecord = Record<string, any>;
 
@@ -31,11 +32,31 @@ export interface OfflineQueueEntry {
 	status: OfflineQueueStatus;
 	idempotency_key: string;
 	last_error: string | null;
+	/** The server refused this entry. Older versions did not set it. */
+	refused?: boolean;
+	/** The sale may have been entered by hand since. Only the cashier can decide. */
+	needs_decision?: boolean;
+	/** When the cashier said that the sale is in the system already. */
+	entered_by_hand_at?: string;
+	/** Name of the unsubmitted document the server keeps for a refused sale. */
+	server_draft?: string;
 }
+
+export type QueueSyncResult = {
+	pending: number;
+	synced: number;
+	/** The server wants a cashier PIN before it takes anything. */
+	locked?: true;
+};
+
+type ClaimedQueueEntry = OfflineQueueEntry & {
+	beforeClaim: OfflineQueueEntry;
+};
 
 const WRITE_QUEUE_TABLE = "write_queue";
 const MAX_RETRY_COUNT = 5;
 const SYNCING_LEASE_MS = 5 * 60 * 1000;
+const AUTOMATIC_RETRY_INTERVAL_MS = 15 * 60 * 1000;
 
 const ENTITY_MEMORY_KEYS: Record<OfflineEntityType, string> = {
 	invoice: "offline_invoices",
@@ -122,6 +143,20 @@ function isStaleSyncLease(entry: OfflineQueueEntry) {
 	}
 
 	return Date.now() - lastAttempt >= SYNCING_LEASE_MS;
+}
+
+function lastAttemptTime(entry: OfflineQueueEntry) {
+	return Date.parse(entry.last_attempt_at || "") || 0;
+}
+
+function mustWait(entry: OfflineQueueEntry) {
+	const refusedRecently =
+		entry.status === "failed" &&
+		Date.now() - Date.parse(entry.last_attempt_at || "") <
+			AUTOMATIC_RETRY_INTERVAL_MS;
+	return (
+		refusedRecently || Date.now() < Date.parse(entry.next_attempt_at || "")
+	);
 }
 
 function toErrorMessage(error: unknown) {
@@ -275,6 +310,8 @@ function toPublicSnapshot(entry: OfflineQueueEntry) {
 		status: entry.status,
 		idempotency_key: entry.idempotency_key,
 		last_error: entry.last_error,
+		server_draft: entry.server_draft,
+		needs_decision: entry.needs_decision,
 	};
 }
 
@@ -342,7 +379,10 @@ export async function refreshAllQueueMemory() {
 async function enqueueWriteQueueEntryInternal(
 	entityType: OfflineEntityType,
 	payload: AnyRecord,
-	options: { idempotencyKey?: string } = {},
+	options: {
+		idempotencyKey?: string;
+		fields?: Partial<OfflineQueueEntry>;
+	} = {},
 ) {
 	const normalizedPayload = normalizePayload(entityType, payload);
 	const idempotencyKey =
@@ -379,6 +419,7 @@ async function enqueueWriteQueueEntryInternal(
 			status: "pending",
 			idempotency_key: idempotencyKey,
 			last_error: null,
+			...options.fields,
 		};
 
 		const queueId = await table.add(entry);
@@ -396,6 +437,18 @@ export async function enqueueWriteQueueEntry(
 ) {
 	await ensureOfflineQueueReady();
 	return enqueueWriteQueueEntryInternal(entityType, payload, options);
+}
+
+/** Adds an entry that is not sent until the cashier has decided about it. */
+export async function enqueueUndecidedEntry(
+	entityType: OfflineEntityType,
+	payload: AnyRecord,
+	fields: Pick<OfflineQueueEntry, "created_at" | "server_draft">,
+) {
+	await ensureOfflineQueueReady();
+	return enqueueWriteQueueEntryInternal(entityType, payload, {
+		fields: { ...fields, status: "dead_letter", needs_decision: true },
+	});
 }
 
 export async function deleteWriteQueueEntry(
@@ -419,6 +472,51 @@ export async function deleteWriteQueueEntryByIndex(
 	await deleteWriteQueueEntry(entityType, target.queue_id);
 }
 
+async function changeStoppedEntry(
+	entityType: OfflineEntityType,
+	queueId: number,
+	changes: Partial<OfflineQueueEntry>,
+) {
+	await ensureOfflineQueueReady();
+	const table = db.table(WRITE_QUEUE_TABLE);
+	await db.transaction("rw", table, async () => {
+		const entry = (await table.get(queueId)) as
+			| OfflineQueueEntry
+			| undefined;
+		if (
+			entry?.entity_type !== entityType ||
+			!["failed", "dead_letter"].includes(entry.status)
+		) {
+			return;
+		}
+		await table.put({ ...entry, needs_decision: false, ...changes });
+	});
+	await refreshQueueMemory(entityType);
+}
+
+/** Gives an entry that is no longer sent five new attempts and keeps the last reason. */
+export async function retryWriteQueueEntry(
+	entityType: OfflineEntityType,
+	queueId: number,
+) {
+	await changeStoppedEntry(entityType, queueId, {
+		status: "pending",
+		retry_count: 0,
+	});
+}
+
+/** Takes an entry off the list. Its record stays as long as those of sent entries. */
+export async function markWriteQueueEntryEntered(
+	entityType: OfflineEntityType,
+	queueId: number,
+) {
+	await changeStoppedEntry(entityType, queueId, {
+		status: "synced",
+		last_attempt_at: nowIso(),
+		entered_by_hand_at: nowIso(),
+	});
+}
+
 export async function clearWriteQueueEntries(
 	entityType: OfflineEntityType,
 	options: { includeSynced?: boolean } = {},
@@ -440,13 +538,19 @@ export async function clearWriteQueueEntries(
 	await refreshQueueMemory(entityType);
 }
 
+/**
+ * `automatic`: nobody asked for this attempt. Entries that failed a short time ago
+ * are then left alone, so that they neither use up their attempts nor add to the
+ * trouble of the server.
+ */
 export async function claimRetryableQueueEntries(
 	entityType: OfflineEntityType,
+	{ automatic = false } = {},
 ) {
 	await ensureOfflineQueueReady();
 
 	const table = db.table(WRITE_QUEUE_TABLE);
-	const claimed: OfflineQueueEntry[] = [];
+	const claimed: ClaimedQueueEntry[] = [];
 	const claimTimestamp = nowIso();
 
 	await db.transaction("rw", table, async () => {
@@ -454,6 +558,8 @@ export async function claimRetryableQueueEntries(
 			.where("entity_type")
 			.equals(entityType)
 			.sortBy("created_at")) as OfflineQueueEntry[];
+		// An entry that breaks the server every time must not hold up the others.
+		entries.sort((a, b) => lastAttemptTime(a) - lastAttemptTime(b));
 
 		for (const entry of entries) {
 			if (!isRetryableStatus(entry.status)) {
@@ -461,6 +567,16 @@ export async function claimRetryableQueueEntries(
 			}
 
 			if (entry.status === "syncing" && !isStaleSyncLease(entry)) {
+				continue;
+			}
+
+			if (entry.needs_decision) {
+				// Nobody sends it any more, so the cashier can decide now.
+				await table.put({ ...entry, status: "dead_letter" });
+				continue;
+			}
+
+			if (automatic && mustWait(entry)) {
 				continue;
 			}
 
@@ -476,12 +592,40 @@ export async function claimRetryableQueueEntries(
 			};
 
 			await table.put(nextEntry);
-			claimed.push(nextEntry);
+			claimed.push({ ...nextEntry, beforeClaim: entry });
 		}
 	});
 
 	await refreshQueueMemory(entityType);
 	return claimed;
+}
+
+/**
+ * Decides after a failed attempt whether the sync goes on. When the server did not judge
+ * the entry itself, the `unsent` ones have no better chance. They are then as they were
+ * before this sync.
+ */
+export async function stopsTheSync(
+	entityType: OfflineEntityType,
+	error: unknown,
+	unsent: ClaimedQueueEntry[],
+) {
+	if (!isDeliveryProblem(error)) return false;
+	for (const { queue_id, last_attempt_at, beforeClaim } of unsent) {
+		await updateClaimedQueueEntry(
+			entityType,
+			Number(queue_id),
+			last_attempt_at,
+			(current) => ({
+				...current,
+				status: beforeClaim.status,
+				last_attempt_at: beforeClaim.last_attempt_at,
+				next_attempt_at: beforeClaim.next_attempt_at,
+				last_error: beforeClaim.last_error,
+			}),
+		);
+	}
+	return true;
 }
 
 async function updateClaimedQueueEntry(
@@ -586,6 +730,7 @@ export async function markWriteQueueEntryFailed(
 	queueId: number,
 	error: unknown,
 	expectedLastAttemptAt: string | null | undefined,
+	serverDraft = "",
 ) {
 	await ensureOfflineQueueReady();
 
@@ -594,17 +739,28 @@ export async function markWriteQueueEntryFailed(
 		queueId,
 		expectedLastAttemptAt,
 		(current) => {
-			const nextRetryCount = Number(current.retry_count || 0) + 1;
-			const nextStatus: OfflineQueueStatus =
-				nextRetryCount >= MAX_RETRY_COUNT ? "dead_letter" : "failed";
-
-			return {
+			const attempted: OfflineQueueEntry = {
 				...current,
-				status: nextStatus,
-				retry_count: nextRetryCount,
 				last_attempt_at: nowIso(),
 				next_attempt_at: null,
-				last_error: toErrorMessage(error),
+				last_error: getServerReason(error) || toErrorMessage(error),
+			};
+			if (isDeliveryProblem(error)) {
+				return {
+					...attempted,
+					status: "pending",
+					next_attempt_at: pauseAfter(error),
+				};
+			}
+
+			const nextRetryCount = Number(current.retry_count || 0) + 1;
+			const exhausted = nextRetryCount >= MAX_RETRY_COUNT;
+			return {
+				...attempted,
+				status: exhausted ? "dead_letter" : "failed",
+				retry_count: nextRetryCount,
+				refused: true,
+				...(serverDraft ? { server_draft: serverDraft } : {}),
 			};
 		},
 	);
@@ -663,10 +819,69 @@ export async function migrateLegacyOfflineQueues() {
 	}
 }
 
+/**
+ * The previous version kept the failed request as text, or only its message. Null when
+ * the server did not judge the sale. An unknown text counts as a refusal.
+ */
+function readRefusal(lastError: string | null): string | null {
+	let error: AnyRecord = { message: lastError };
+	try {
+		const request = JSON.parse(lastError || "");
+		if (request && typeof request === "object") error = request;
+	} catch {
+		// It is only the message.
+	}
+	if (isDeliveryProblem(error)) return null;
+	return (
+		getServerReason(error) || (error.status ? `HTTP ${error.status}` : "")
+	);
+}
+
+/**
+ * The previous version also counted a locked till or a missing answer as a failed
+ * try. A sale it still sent starts again from zero. A sale it gave up, or one the
+ * server refused, may have been entered by hand since, so the cashier decides. This
+ * happens once: this version marks what was refused.
+ */
+async function reviewSalesOfThePreviousVersion() {
+	const table = db.table(WRITE_QUEUE_TABLE);
+	await db.transaction("rw", table, async () => {
+		const sales = (await table
+			.where("entity_type")
+			.equals("invoice")
+			.sortBy("created_at")) as OfflineQueueEntry[];
+
+		for (const sale of sales) {
+			if (
+				sale.refused ||
+				sale.needs_decision ||
+				!sale.retry_count ||
+				sale.status === "synced"
+			) {
+				continue;
+			}
+			const refusal = readRefusal(sale.last_error);
+			const changes: Partial<OfflineQueueEntry> =
+				sale.status === "dead_letter" || refusal !== null
+					? { status: "dead_letter", needs_decision: true }
+					: { status: "pending" };
+			// A sale that is being sent stays with the tab that sends it.
+			if (sale.status === "syncing") changes.status = "syncing";
+			await table.put({
+				...sale,
+				...changes,
+				retry_count: 0,
+				last_error: refusal || null,
+			});
+		}
+	});
+}
+
 export async function ensureOfflineQueueReady() {
 	if (!queueReadyPromise) {
 		queueReadyPromise = (async () => {
 			await ensureQueueDbReady();
+			await reviewSalesOfThePreviousVersion();
 			await migrateLegacyOfflineQueues();
 			await refreshAllQueueMemory();
 		})().catch((error) => {

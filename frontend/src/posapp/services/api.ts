@@ -1,3 +1,5 @@
+import { getServerReason, isTerminalLocked } from "../../offline/serverErrors";
+
 export interface CallOptions {
 	freeze?: boolean;
 	freeze_message?: string;
@@ -20,6 +22,8 @@ export interface ApiErrorEnvelope {
 	code: string;
 	message: string;
 	retryable: boolean;
+	/** HTTP status of the failed call. 0: no connection. */
+	status?: number;
 }
 
 export type ApiEnvelope<T = any> =
@@ -281,20 +285,24 @@ function normalizeTransportFailure<T>(
 	const serverMessage =
 		extractServerMessage(responsePayload) ||
 		normalizeMessage(responsePayload?.message, "");
-	if (
-		serverMessage &&
-		classifyBusinessCode(serverMessage) === "TERMINAL_LOCKED"
-	) {
-		return errorEnvelope<T>(requestId, getServerTime(responsePayload), {
-			code: "TERMINAL_LOCKED",
-			message: serverMessage,
-			retryable: false,
-		});
-	}
-
 	const status =
 		Number(error?.status || error?.httpStatus || error?.xhr?.status || 0) ||
 		null;
+	const retryable = isRetryableTransportStatus(status);
+	const businessCode = isTerminalLocked({ responseJSON: responsePayload })
+		? "TERMINAL_LOCKED"
+		: serverMessage && classifyBusinessCode(serverMessage);
+	if (businessCode && (!retryable || businessCode === "TERMINAL_LOCKED")) {
+		return errorEnvelope<T>(requestId, getServerTime(responsePayload), {
+			code: businessCode,
+			message:
+				getServerReason({ responseJSON: responsePayload }) ||
+				serverMessage,
+			retryable: false,
+			status: status ?? 0,
+		});
+	}
+
 	const statusText =
 		error?.statusText ||
 		error?.xhr?.statusText ||
@@ -308,7 +316,8 @@ function normalizeTransportFailure<T>(
 	return errorEnvelope<T>(requestId, getServerTime(error), {
 		code: status ? "HTTP_ERROR" : "TRANSPORT_ERROR",
 		message,
-		retryable: isRetryableTransportStatus(status),
+		retryable,
+		status: status ?? 0,
 	});
 }
 
@@ -352,6 +361,12 @@ const api = {
 		return new Promise((resolve) => {
 			let settled = false;
 			let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+			// Frappe tells the error callback nothing about most failures. The
+			// promise of the call always carries the failed request.
+			let hasPromise = true;
+			let reported: { error: any } | null = null;
+			const fail = (error: any) =>
+				settle(normalizeTransportFailure<T>(error, requestId));
 			const handleAbort = () =>
 				settle(normalizeAbortFailure<T>(requestId));
 
@@ -381,7 +396,7 @@ const api = {
 			}, timeoutMs);
 
 			try {
-				frappe.call({
+				const request: any = frappe.call({
 					method,
 					args: callArgs,
 					freeze: options.freeze || false,
@@ -422,11 +437,18 @@ const api = {
 						);
 					},
 					error: (error: any) => {
-						settle(normalizeTransportFailure<T>(error, requestId));
+						reported = { error };
+						if (!hasPromise) fail(error);
 					},
 				});
+				hasPromise = typeof request?.then === "function";
+				const failAsReported = () => {
+					if (reported) fail(reported.error);
+				};
+				if (hasPromise) request.then(failAsReported, fail);
+				else failAsReported();
 			} catch (error) {
-				settle(normalizeTransportFailure<T>(error, requestId));
+				fail(error);
 			}
 		});
 	},
