@@ -300,17 +300,68 @@ describe("a till comes back online by itself", () => {
 		expect(realtime.socket.connect).toHaveBeenCalledTimes(1);
 	});
 
-	it("does not poll while the till is online and the realtime connection works", async () => {
+	it("asks an online server about once a minute, and shows nothing, while the realtime connection works", async () => {
 		const fetchMock = stubServer({ application: true });
 		till = createTill();
 		till.lifecycle.start();
 		await settle();
 		fetchMock.mockClear();
+		const connecting = vi.fn();
+		const stopWatch = watch(till.serverConnecting, connecting, {
+			flush: "sync",
+		});
 
 		await vi.advanceTimersByTimeAsync(10 * MINUTE);
+		stopWatch();
 
-		expect(fetchMock).not.toHaveBeenCalled();
+		const pings = fetchMock.mock.calls.filter(([url]) =>
+			String(url).includes("ping"),
+		);
+		expect(pings.length).toBeGreaterThanOrEqual(9);
+		expect(pings.length).toBeLessThanOrEqual(20);
+		expect(connecting).not.toHaveBeenCalled();
 	});
+
+	it("notices that the application is gone while the realtime connection still works", async () => {
+		const server = { application: true };
+		stubServer(server);
+		till = createTill();
+		till.lifecycle.start();
+		await settle();
+
+		server.application = false;
+		await vi.advanceTimersByTimeAsync(3 * MINUTE);
+
+		expect(till.serverOnline.value).toBe(false);
+		expect((window as any).serverOnline).toBe(false);
+	});
+
+	it.each(["connect", "reconnect"])(
+		"does not take the realtime connection for an answer of the application (%s)",
+		async (event) => {
+			const server = { application: true };
+			stubServer(server);
+			till = createTill();
+			till.lifecycle.start();
+			await settle();
+			server.application = false;
+			till.realtime.emit("disconnect");
+			await settle();
+			expect(till.serverOnline.value).toBe(false);
+			till.onSyncInvoices.mockClear();
+
+			till.realtime.emit(event);
+			await settle();
+			expect(till.serverOnline.value).toBe(false);
+			expect(till.onSyncInvoices).not.toHaveBeenCalled();
+
+			server.application = true;
+			till.realtime.emit(event);
+			await settle();
+			expect(till.serverOnline.value).toBe(true);
+			expect(till.onSyncInvoices).toHaveBeenCalled();
+		},
+	);
 
 	it("never returns online on its own after somebody chose Go Offline", async () => {
 		const fetchMock = stubServer({ application: true });
