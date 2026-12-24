@@ -6,7 +6,6 @@ import { defineComponent, h } from "vue";
 
 const offlineMocks = vi.hoisted(() => ({
 	getOfflineInvoices: vi.fn(),
-	deleteOfflineInvoice: vi.fn(async () => undefined),
 	getPendingOfflineInvoiceCount: vi.fn(() => 0),
 	retryOfflineInvoice: vi.fn(async () => true),
 }));
@@ -96,7 +95,6 @@ describe("OfflineInvoicesDialog queue refresh", () => {
 
 		beforeEach(() => {
 			offlineMocks.retryOfflineInvoice.mockClear();
-			offlineMocks.deleteOfflineInvoice.mockClear();
 			offlineMocks.getOfflineInvoices.mockReturnValue([
 				sale(11, "pending"),
 				sale(12, "dead_letter", "The batch has expired."),
@@ -142,18 +140,14 @@ describe("OfflineInvoicesDialog queue refresh", () => {
 			);
 		});
 
-		it("deletes the sale of the chosen row in a sorted list", async () => {
+		it("cannot be deleted, and neither can a waiting sale", async () => {
 			const wrapper = await openList({
 				posa_allow_delete_offline_invoice: 1,
 			});
-			const row = wrapper
-				.findAll(".row")
-				.find((entry) => entry.text().includes("Customer 13"))!;
 
-			await row.get(".delete-btn").trigger("click");
-			await flushPromises();
-
-			expect(offlineMocks.deleteOfflineInvoice).toHaveBeenCalledWith(13);
+			expect(wrapper.findAll(".row")).toHaveLength(2);
+			expect(wrapper.findAll('[data-test="stuck-sale"]')).toHaveLength(1);
+			expect(wrapper.findAll(".delete-btn")).toHaveLength(0);
 		});
 	});
 });
