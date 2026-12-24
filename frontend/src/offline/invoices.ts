@@ -293,7 +293,8 @@ export function getStuckOfflineInvoiceCount() {
 /** Sales that may have been entered by hand. Only the cashier can decide. */
 export function getUndecidedOfflineInvoiceCount() {
 	return getOfflineInvoices().filter(
-		(entry: AnyRecord) => entry.needs_decision,
+		(entry: AnyRecord) =>
+			entry.status === "dead_letter" && entry.needs_decision,
 	).length;
 }
 

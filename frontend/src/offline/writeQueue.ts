@@ -553,6 +553,12 @@ export async function claimRetryableQueueEntries(
 				continue;
 			}
 
+			if (entry.needs_decision) {
+				// Nobody sends it any more, so the cashier can decide now.
+				await table.put({ ...entry, status: "dead_letter" });
+				continue;
+			}
+
 			if (automatic && mustWait(entry)) {
 				continue;
 			}
