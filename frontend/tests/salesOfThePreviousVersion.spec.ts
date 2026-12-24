@@ -22,6 +22,18 @@ const LOCKED_ERROR = JSON.stringify({
 	},
 });
 
+/** The same after a refusal of the server. */
+const REFUSED_ERROR = JSON.stringify({
+	readyState: 4,
+	status: 417,
+	responseJSON: {
+		exc_type: "ValidationError",
+		_server_messages: JSON.stringify([
+			JSON.stringify({ message: "The batch has expired." }),
+		]),
+	},
+});
+
 const minutesAgo = (minutes: number) =>
 	new Date(Date.now() - minutes * 60_000).toISOString();
 
@@ -50,11 +62,11 @@ const entryOfPreviousVersion = (changes: Record<string, unknown> = {}) => ({
 	...changes,
 });
 
-const failedTries = (count: number) => ({
+const failedTries = (count: number, last_error = LOCKED_ERROR) => ({
 	status: count < 5 ? "failed" : "dead_letter",
 	retry_count: count,
 	last_attempt_at: minutesAgo(1),
-	last_error: LOCKED_ERROR,
+	last_error,
 });
 
 type Till = typeof import("../src/offline/index");
@@ -104,7 +116,6 @@ describe("a sale that the previous version left waiting", () => {
 		["without a try", {}],
 		["after one failed try", failedTries(1)],
 		["after four failed tries", failedTries(4)],
-		["after five failed tries", failedTries(5)],
 		[
 			"when the update interrupted its sync",
 			{ status: "syncing", last_attempt_at: minutesAgo(10) },
@@ -127,20 +138,88 @@ describe("a sale that the previous version left waiting", () => {
 		expect(till.getPendingOfflineInvoiceCount()).toBe(0);
 	});
 
-	it.each([1, 4, 5])(
-		"is not shown as refused after %i failed tries",
-		async (count) => {
-			await updateTillWith(entryOfPreviousVersion(failedTries(count)));
+	it.each([1, 4])("is not shown as refused after %i tries", async (count) => {
+		await updateTillWith(entryOfPreviousVersion(failedTries(count)));
 
-			expect(till.getPendingOfflineInvoiceCount()).toBe(1);
+		expect(till.getPendingOfflineInvoiceCount()).toBe(1);
+		expect(till.getStuckOfflineInvoiceCount()).toBe(0);
+		expect(till.getUndecidedOfflineInvoiceCount()).toBe(0);
+		expect(till.getOfflineInvoices()[0]).toMatchObject({
+			status: "pending",
+			retry_count: 0,
+			last_error: null,
+		});
+	});
+
+	describe.each([
+		["five failed tries", failedTries(5), null],
+		[
+			"one refusal",
+			failedTries(1, REFUSED_ERROR),
+			"The batch has expired.",
+		],
+		[
+			"five refusals",
+			failedTries(5, REFUSED_ERROR),
+			"The batch has expired.",
+		],
+	])("after %s", (_name, changes, reason) => {
+		beforeEach(async () => {
+			await updateTillWith(entryOfPreviousVersion(changes));
+		});
+
+		it("waits for the decision of the cashier and is never sent by itself", async () => {
+			await till.syncOfflineInvoices({ automatic: true });
+			await till.syncOfflineInvoices();
+			await reload();
+			await till.syncOfflineInvoices();
+
+			expect(submissions()).toEqual([]);
+			expect(till.getUndecidedOfflineInvoiceCount()).toBe(1);
 			expect(till.getStuckOfflineInvoiceCount()).toBe(0);
-			expect(till.getOfflineInvoices()[0]).toMatchObject({
-				status: "pending",
-				retry_count: 0,
-				last_error: null,
-			});
-		},
-	);
+			expect(till.getOfflineInvoices()).toEqual([
+				expect.objectContaining({
+					needs_decision: true,
+					created_at: MADE_AT,
+					last_error: reason,
+				}),
+			]);
+		});
+
+		it('is sent once and with its own time after "Send"', async () => {
+			await till.retryOfflineInvoice(
+				till.getOfflineInvoices()[0].queue_id,
+			);
+			await reload();
+			await till.syncOfflineInvoices({ automatic: true });
+			await till.syncOfflineInvoices();
+
+			expect(submissions()).toEqual([
+				expect.objectContaining({
+					posa_client_request_id: "sale-1",
+					_posa_offline_created_at: MADE_AT,
+				}),
+			]);
+			expect((await row()).status).toBe("synced");
+		});
+
+		it('is never sent after "Already entered", but a record stays', async () => {
+			await till.markOfflineInvoiceEntered(
+				till.getOfflineInvoices()[0].queue_id,
+			);
+			await reload();
+			await till.syncOfflineInvoices();
+
+			expect(submissions()).toEqual([]);
+			expect(till.getPendingOfflineInvoiceCount()).toBe(0);
+			await expect(
+				till.assertOfflineDataCanBeCleared(),
+			).resolves.toBeUndefined();
+			expect(
+				Date.parse((await row()).entered_by_hand_at),
+			).toBeGreaterThan(Date.now() - 60_000);
+		});
+	});
 
 	it("gets five tries once, and not again after every reload", async () => {
 		await updateTillWith(entryOfPreviousVersion(failedTries(4)));

@@ -296,6 +296,33 @@ describe("a waiting sale the server does not accept", () => {
 		},
 	);
 
+	it("is announced once when the cashier has to decide", async () => {
+		const toastStore = { show: vi.fn() };
+		let undecided = 2;
+		const metrics = useQueueMetrics({
+			getCacheUsageEstimate: async () => ({}),
+			getUndecidedOfflineInvoiceCount: () => undecided,
+			syncOfflineInvoices: async () => ({}),
+			toastStore,
+		});
+
+		await metrics.syncQueues();
+		const [message] = toastStore.show.mock.lastCall!;
+		expect(message.title).toBe("2 sales need your decision");
+		expect(message.detail).toContain('"Offline Invoices"');
+		expect(message.detail).toContain('"Send"');
+		expect(message.detail).toContain('"Already entered"');
+		expect(message.timeout).toBe(-1);
+
+		await metrics.syncQueues();
+		expect(toastStore.show).toHaveBeenCalledTimes(1);
+		await metrics.syncQueues({ requested: true });
+		expect(toastStore.show).toHaveBeenCalledTimes(2);
+		undecided = 3;
+		await metrics.syncQueues();
+		expect(toastStore.show).toHaveBeenCalledTimes(3);
+	});
+
 	it("becomes one submitted sale when it is sent again", async () => {
 		await makeSale();
 		server.failure = failedCall(417, REASON);
