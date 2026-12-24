@@ -25,6 +25,7 @@ vi.mock("../src/utils/clearAllCaches", () => ({
 import Navbar from "../src/posapp/components/Navbar.vue";
 import StatusIndicator from "../src/posapp/components/navbar/StatusIndicator.vue";
 import { useEmployeeStore } from "../src/posapp/stores/employeeStore";
+import { forceClearAllCache } from "../src/offline/index";
 import { clearAllCaches } from "../src/utils/clearAllCaches";
 
 describe("Navbar supervisor access", () => {
@@ -305,6 +306,37 @@ describe("Navbar supervisor access", () => {
 			manualOffline: true,
 			pendingInvoices: 4,
 		});
+	});
+
+	it("shows the reason long enough to read when clearing is refused", async () => {
+		(
+			forceClearAllCache as unknown as ReturnType<typeof vi.fn>
+		).mockRejectedValueOnce(new Error("2 sales are waiting. Nothing was deleted."));
+		vi.mocked(clearAllCaches).mockClear();
+		vi.spyOn(console, "error").mockImplementation(() => {});
+
+		const wrapper = shallowMount(Navbar, {
+			props: { posProfile: { name: "Main POS" } },
+			global: {
+				mocks: {
+					__: (value: string) => value,
+					$theme: { isDark: { value: false } },
+				},
+			},
+		});
+		const toastStore = (wrapper.vm as any).toastStore;
+		const show = vi.spyOn(toastStore, "show");
+
+		await (wrapper.vm as any).clearCache();
+
+		expect(clearAllCaches).not.toHaveBeenCalled();
+		expect(show).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				detail: "2 sales are waiting. Nothing was deleted.",
+			}),
+		);
+		const shown = show.mock.calls.at(-1)?.[0] as { timeout?: number };
+		expect(shown.timeout).toBeGreaterThanOrEqual(10_000);
 	});
 
 	it("fails closed and marks the server lock pending when lock persistence fails", async () => {
