@@ -42,6 +42,8 @@ export type RefusedSale = {
 	draft: string;
 	/** All automatic attempts are used up. */
 	exhausted: boolean;
+	/** Name of the cancelled invoice, if somebody cancelled the sale on the server. */
+	cancelledInvoice?: string;
 };
 
 const asBoolean = (value: any): boolean => {
@@ -333,15 +335,24 @@ async function saveSaleAsDraft(invoice: AnyRecord): Promise<string> {
 	}
 }
 
+function describeSale(invoice: AnyRecord) {
+	return {
+		requestId: invoice.posa_client_request_id,
+		customer: invoice.customer_name || invoice.customer,
+		amount: `${invoice.currency || ""} ${Number(invoice.grand_total || 0).toLocaleString()}`.trim(),
+		reason: "",
+		draft: "",
+		exhausted: false,
+	};
+}
+
 function describeRefusedSale(
 	{ queue_id, payload: { invoice } }: AnyRecord,
 	error: unknown,
 	draft: string,
 ): RefusedSale {
 	return {
-		requestId: invoice.posa_client_request_id,
-		customer: invoice.customer_name || invoice.customer,
-		amount: `${invoice.currency || ""} ${Number(invoice.grand_total || 0).toLocaleString()}`.trim(),
+		...describeSale(invoice),
 		reason: getServerReason(error),
 		draft,
 		exhausted: getOfflineInvoices().some(
@@ -351,11 +362,22 @@ function describeRefusedSale(
 	};
 }
 
+/** Somebody cancelled the sale on purpose, so the till only tells the cashier. */
+function describeCancelledSale(
+	invoice: AnyRecord,
+	answer: AnyRecord | null | undefined,
+): RefusedSale | null {
+	return Number(answer?.docstatus) === 2
+		? { ...describeSale(invoice), cancelledInvoice: answer?.name }
+		: null;
+}
+
 /**
  * Nobody knows what became of a sale whose copy an earlier start left behind. The
  * server is asked first. What it did not submit is shown to the cashier.
  */
 async function reviewLeftoverSales() {
+	const cancelled: RefusedSale[] = [];
 	for (const copy of await getLeftoverInvoiceCopies()) {
 		let onServer: AnyRecord | null = null;
 		try {
@@ -369,9 +391,11 @@ async function reviewLeftoverSales() {
 			onServer = response?.message?.invoice || null;
 		} catch (error) {
 			// The next sync asks again.
-			if (isDeliveryProblem(error)) return;
+			if (isDeliveryProblem(error)) break;
 			console.error("Failed to look up a sale on the server", error);
 		}
+		const cancelledSale = describeCancelledSale(copy.invoice, onServer);
+		if (cancelledSale) cancelled.push(cancelledSale);
 		if (!Number(onServer?.docstatus)) {
 			await enqueueUndecidedEntry(
 				INVOICE_ENTITY,
@@ -384,12 +408,14 @@ async function reviewLeftoverSales() {
 		}
 		await removeInvoiceOutboxEntry(copy.client_request_id);
 	}
+	return cancelled;
 }
 
 export type InvoiceSyncResult = {
 	pending: number;
 	synced: number;
 	drafted: number;
+	/** Sales that are not entered: refused, or cancelled on the server. */
 	refused?: RefusedSale[];
 	/** The server wants a cashier PIN before it takes any sale. */
 	locked?: boolean;
@@ -427,19 +453,20 @@ export async function syncOfflineInvoices({
 	invoiceSyncInProgress = true;
 	try {
 		await syncOfflineCustomers({ automatic });
+		const refused: RefusedSale[] = [];
 		if (!shouldWriteInvoiceOutbox() && !isOffline()) {
-			await reviewLeftoverSales();
+			refused.push(...(await reviewLeftoverSales()));
 		}
 
 		const invoices = getOfflineInvoices();
 		if (!invoices.length) {
 			const totals = { pending: 0, synced: 0, drafted: 0 };
 			setLastSyncTotals(totals);
-			return totals;
+			return { ...totals, refused };
 		}
 
 		if (isOffline()) {
-			return { pending: invoices.length, synced: 0, drafted: 0 };
+			return { pending: invoices.length, synced: 0, drafted: 0, refused };
 		}
 
 		const claimedEntries = await claimRetryableQueueEntries(
@@ -453,13 +480,13 @@ export async function syncOfflineInvoices({
 				pending: getPendingOfflineInvoiceCount(),
 				synced: 0,
 				drafted: 0,
+				refused,
 			};
 		}
 
 		let synced = 0;
 		let drafted = 0;
 		let locked = false;
-		const refused: RefusedSale[] = [];
 
 		for (const entry of claimedEntries) {
 			const queuedInvoice: AnyRecord = {
@@ -471,14 +498,19 @@ export async function syncOfflineInvoices({
 				},
 			};
 			try {
-				await frappe.call({
+				const response = await frappe.call({
 					method: "posawesome.posawesome.api.invoices.submit_invoice",
 					args: {
 						invoice: queuedInvoice.invoice,
 						data: queuedInvoice.data,
 					},
 				});
-				synced += 1;
+				const cancelledSale = describeCancelledSale(
+					queuedInvoice.invoice,
+					response?.message,
+				);
+				if (cancelledSale) refused.push(cancelledSale);
+				else synced += 1;
 				await markWriteQueueEntrySynced(
 					INVOICE_ENTITY,
 					Number(entry.queue_id),

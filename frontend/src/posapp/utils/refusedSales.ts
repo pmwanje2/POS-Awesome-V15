@@ -12,12 +12,22 @@ export const TILL_LOCKED_MESSAGE = {
 	detail: "Enter the cashier PIN. The till then sends the waiting sales by itself.",
 };
 
-/** Names every refused sale in a message that stays until the cashier closes it. */
+/** Names every refused or cancelled sale in a message that stays until the cashier closes it. */
 export function showRefusedSales(
 	toastStore: ToastStoreLike | undefined,
 	refused: RefusedSale[] = [],
 ) {
 	for (const sale of refused) {
+		if (sale.cancelledInvoice) {
+			toastStore?.show?.({
+				key: `refused-sale::${sale.requestId}`,
+				title: `Sale to ${sale.customer} (${sale.amount}) was cancelled on the server`,
+				detail: `Somebody cancelled invoice ${sale.cancelledInvoice}. The sale was not entered again and is no longer in the list of waiting sales. Ask your supervisor before you enter it as a new sale.`,
+				color: "warning",
+				timeout: -1,
+			});
+			continue;
+		}
 		toastStore?.show?.({
 			key: `refused-sale::${sale.requestId}`,
 			title: `Sale to ${sale.customer} (${sale.amount}) was not completed`,
