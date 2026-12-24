@@ -72,7 +72,7 @@ export function getPendingOfflineCustomerCount() {
 	return getQueuedPayloadCount(CUSTOMER_ENTITY);
 }
 
-export async function syncOfflineCustomers() {
+export async function syncOfflineCustomers({ automatic = false } = {}) {
 	const customers = getOfflineCustomers();
 	if (!customers.length) {
 		return { pending: 0, synced: 0 };
@@ -81,7 +81,9 @@ export async function syncOfflineCustomers() {
 		return { pending: customers.length, synced: 0 };
 	}
 
-	const claimedEntries = await claimRetryableQueueEntries(CUSTOMER_ENTITY);
+	const claimedEntries = await claimRetryableQueueEntries(CUSTOMER_ENTITY, {
+		automatic,
+	});
 	if (!claimedEntries.length) {
 		return { pending: getPendingOfflineCustomerCount(), synced: 0 };
 	}

@@ -956,6 +956,7 @@ onMounted(() => {
 	initializeData();
 	bootSync.start();
 	networkLifecycle.start();
+	queueMetrics.startRegularSync();
 	customerReadiness.start();
 	setupEventListeners();
 	handleRefreshCacheUsage();
@@ -971,6 +972,7 @@ onBeforeUnmount(() => {
 	}
 	bootSync.stop();
 	networkLifecycle.stop();
+	queueMetrics.stopRegularSync();
 	customerReadiness.stop();
 	if (eventBus) {
 		eventBus.off("data-loaded");

@@ -38,12 +38,15 @@ type UseQueueMetricsOptions = {
 	translate?: (message: string, args?: any[]) => string;
 };
 
+const REGULAR_SYNC_MS = 60_000;
+
 export function useQueueMetrics(options: UseQueueMetricsOptions) {
 	const cacheUsage = ref(0);
 	const cacheUsageLoading = ref(false);
 	const cacheUsageDetails = ref({ total: 0, indexedDB: 0, localStorage: 0 });
 	const syncTotals = ref({ pending: 0, synced: 0, drafted: 0 });
 	let announcedUndecided = 0;
+	let regularSyncTimer: ReturnType<typeof setTimeout> | null = null;
 	const __ = options.translate || ((message: string) => message);
 
 	async function refreshCacheUsage() {
@@ -96,18 +99,30 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 		announcedUndecided = count;
 	}
 
-	/** `requested`: the cashier asked for it, so whatever is not sent needs an explanation. */
-	async function syncQueues({ requested = false } = {}) {
+	/** Sales the till sends by itself. The others wait for the cashier. */
+	function countWaitingSales() {
+		return (
+			(options.getPendingOfflineInvoiceCount?.() || 0) -
+			(options.getStuckOfflineInvoiceCount?.() || 0) -
+			(options.getUndecidedOfflineInvoiceCount?.() || 0)
+		);
+	}
+
+	/**
+	 * `requested`: the cashier asked for it, so whatever is not sent needs an explanation.
+	 * `quiet`: it happens every minute, so only results are worth a message.
+	 */
+	async function syncQueues({ requested = false, quiet = false } = {}) {
 		const pending = options.getPendingOfflineInvoiceCount?.() || 0;
 		const pendingCashMovements =
 			options.getPendingOfflineCashMovementCount?.() || 0;
-		if (pending) {
+		if (pending && !quiet) {
 			options.toastStore?.show?.({
 				title: `${pending} invoice${pending > 1 ? "s" : ""} pending for sync`,
 				color: "warning",
 			});
 		}
-		if (pendingCashMovements) {
+		if (pendingCashMovements && !quiet) {
 			options.toastStore?.show?.({
 				title: `${pendingCashMovements} cash movement${pendingCashMovements > 1 ? "s" : ""} pending for sync`,
 				color: "warning",
@@ -123,7 +138,10 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 		const result = await options.syncOfflineInvoices?.({
 			automatic: !requested,
 		});
-		const cashMovementResult = await options.syncOfflineCashMovements?.();
+		// Every try of a refused cash movement counts, so not every minute.
+		const cashMovementResult = quiet
+			? null
+			: await options.syncOfflineCashMovements?.();
 		if (result?.synced) {
 			options.toastStore?.show?.({
 				title: `${result.synced} offline invoice${result.synced > 1 ? "s" : ""} synced`,
@@ -134,6 +152,20 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 		if (result?.locked) {
 			options.lockTerminal?.();
 			showSyncSkipped();
+		}
+		const waiting = countWaitingSales();
+		if (
+			requested &&
+			waiting > 0 &&
+			!result?.locked &&
+			!result?.refused?.length
+		) {
+			options.toastStore?.show?.({
+				title: `${waiting} sale${waiting > 1 ? "s are" : " is"} still waiting`,
+				detail: "The server has not taken them yet. The till tries again by itself about every minute. Do not ring them up again.",
+				color: "warning",
+				timeout: 10000,
+			});
 		}
 		if (requested && stuck) {
 			options.toastStore?.show?.({
@@ -152,6 +184,37 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 		}
 		await options.syncStore?.updatePendingCount?.();
 		syncTotals.value = result || syncTotals.value;
+	}
+
+	/**
+	 * Nothing else sends a waiting sale while the till stays online, for example after a
+	 * reload during a sync. The random part keeps many tills apart.
+	 */
+	function scheduleRegularSync() {
+		regularSyncTimer = setTimeout(
+			() => {
+				scheduleRegularSync();
+				if (
+					countWaitingSales() > 0 &&
+					!options.isOffline?.() &&
+					!options.isLocked?.()
+				) {
+					void syncQueues({ quiet: true }).catch((error) => {
+						console.error("Regular sync failed", error);
+					});
+				}
+			},
+			REGULAR_SYNC_MS * (0.75 + Math.random() / 2),
+		);
+	}
+
+	function startRegularSync() {
+		if (!regularSyncTimer) scheduleRegularSync();
+	}
+
+	function stopRegularSync() {
+		if (regularSyncTimer) clearTimeout(regularSyncTimer);
+		regularSyncTimer = null;
 	}
 
 	function formatDiagnosticsDetail(
@@ -192,6 +255,8 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 		refreshCacheUsage,
 		checkCacheCapacity,
 		syncQueues,
+		startRegularSync,
+		stopRegularSync,
 		formatDiagnosticsDetail,
 	};
 }

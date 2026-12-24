@@ -426,7 +426,7 @@ export async function syncOfflineInvoices({
 
 	invoiceSyncInProgress = true;
 	try {
-		await syncOfflineCustomers();
+		await syncOfflineCustomers({ automatic });
 		if (!shouldWriteInvoiceOutbox() && !isOffline()) {
 			await reviewLeftoverSales();
 		}
