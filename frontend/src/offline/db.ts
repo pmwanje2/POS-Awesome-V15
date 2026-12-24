@@ -1401,7 +1401,10 @@ async function readWaitingOfflineWork() {
 	return waiting;
 }
 
-function describeWaitingOfflineWork(waiting: Map<string, boolean>) {
+function describeWaitingOfflineWork(
+	waiting: Map<string, boolean>,
+	restWasCleared = false,
+) {
 	const entities = [...waiting.keys()].map((key) => key.split(":")[0]);
 	const parts = Object.entries(WAITING_WORK_NAMES)
 		.map(([entity, [one, many]]) => {
@@ -1414,12 +1417,18 @@ function describeWaitingOfflineWork(waiting: Map<string, boolean>) {
 			? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`
 			: parts[0];
 	const exhausted = [...waiting.values()].filter(Boolean).length;
+	const one = waiting.size === 1;
+	const outcome = restWasCleared
+		? `${one ? "It was" : "They were"} kept.`
+		: "Nothing was deleted.";
 	const sentences = [
-		`${list} on this till ${waiting.size === 1 ? "has" : "have"} not reached the server yet. Nothing was deleted.`,
+		`${list} on this till ${one ? "has" : "have"} not reached the server yet. ${outcome}`,
 	];
 	if (exhausted < waiting.size) {
 		sentences.push(
-			'Connect to the internet and choose "Sync Offline Sales" in the menu, then try again.',
+			restWasCleared
+				? `Choose "Sync Offline Sales" in the menu to send ${one ? "it" : "them"}.`
+				: 'Connect to the internet and choose "Sync Offline Sales" in the menu, then try again.',
 		);
 		if (entities.includes("payment")) {
 			sentences.push("Open the Payments page to send waiting payments.");
@@ -1427,26 +1436,48 @@ function describeWaitingOfflineWork(waiting: Map<string, boolean>) {
 	}
 	if (exhausted) {
 		sentences.push(
-			waiting.size === 1
-				? "It is no longer sent automatically. Ask your manager or support to recover it first."
-				: `${exhausted} of them ${exhausted === 1 ? "is" : "are"} no longer sent automatically. Ask your manager or support to recover ${exhausted === 1 ? "it" : "them"} first.`,
+			one
+				? "It is no longer sent automatically. Ask your manager or support to recover it."
+				: `${exhausted} of them ${exhausted === 1 ? "is" : "are"} no longer sent automatically. Ask your manager or support to recover ${exhausted === 1 ? "it" : "them"}.`,
 		);
 	}
 	return sentences.join(" ");
 }
 
-/** Every function that deletes the POS database or its journals must call this first. */
-export async function assertOfflineDataCanBeCleared() {
-	let waiting: Map<string, boolean>;
+async function readWaitingOfflineWorkOrRefuse() {
 	try {
-		waiting = await readWaitingOfflineWork();
+		return await readWaitingOfflineWork();
 	} catch (error) {
 		console.error("Failed to read waiting offline work", error);
 		throw new Error(
 			"The till could not check whether sales are still waiting. Nothing was deleted. Reload the page and try again, or ask support.",
 		);
 	}
+}
+
+/** Every function that deletes the POS database or its journals must call this first. */
+export async function assertOfflineDataCanBeCleared() {
+	const waiting = await readWaitingOfflineWorkOrRefuse();
 	if (waiting.size) throw new Error(describeWaitingOfflineWork(waiting));
+}
+
+/**
+ * Clears what the till can load again and keeps work the server has not
+ * confirmed. Returns a text about the kept work, or "" if there was none.
+ */
+export async function clearCacheKeepingWaitingWork() {
+	const waiting = await readWaitingOfflineWorkOrRefuse();
+	if (!waiting.size) {
+		await forceClearAllCache();
+		return "";
+	}
+	await clearDerivedOfflineCaches();
+	// Otherwise the till would ask the server for changes only.
+	await db.table("sync_state").clear();
+	Object.keys(localStorage)
+		.filter((key) => key.startsWith("posa_sync_state::"))
+		.forEach((key) => localStorage.removeItem(key));
+	return describeWaitingOfflineWork(waiting, true);
 }
 
 export async function clearAllCache() {

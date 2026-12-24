@@ -132,6 +132,10 @@ Rules:
   "Go Offline".
 - While sales are stored only on the till, the navbar must always show how many
   are waiting. A sync the cashier asked for must never be skipped silently.
+- Nothing may delete the POS database or its journals while sales, payments,
+  customers, or cash movements in it are unconfirmed. "Clear Cache" keeps them
+  and clears the rest. Every function that deletes the database must call
+  `assertOfflineDataCanBeCleared` first.
 
 ---
 
