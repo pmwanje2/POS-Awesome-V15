@@ -4,6 +4,7 @@ import { ensureOfflineInvoiceRequest } from "./idempotency";
 import {
 	enqueueInvoiceOutboxEntry,
 	getInvoiceOutboxMode,
+	removeInvoiceOutboxEntry,
 	syncInvoiceOutboxResource,
 	shouldWriteInvoiceOutbox,
 } from "./invoiceOutbox";
@@ -240,6 +241,18 @@ export async function saveOfflineInvoice(entry: AnyRecord) {
 	}
 
 	return createdEntry;
+}
+
+/**
+ * Puts a sale the server did not answer in the list of waiting sales. The server
+ * recognises its request ID, so a sale that did arrive is not posted twice.
+ */
+export async function keepUnansweredInvoice(entry: AnyRecord) {
+	const waiting = await enqueueWriteQueueEntry(INVOICE_ENTITY, entry);
+	if (!shouldWriteInvoiceOutbox()) {
+		await removeInvoiceOutboxEntry(entry.invoice.posa_client_request_id);
+	}
+	return waiting;
 }
 
 export function getOfflineInvoices() {

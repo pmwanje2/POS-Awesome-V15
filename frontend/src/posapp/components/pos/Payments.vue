@@ -831,7 +831,7 @@ const {
 							waitForPostSubmitPayments: Boolean(printOptions.waitForPostSubmitPayments),
 							waitForInvoiceProcessing: Boolean(printOptions.waitForInvoiceProcessing),
 						});
-					} else if (isOffline()) {
+					} else if (printOptions.offline || isOffline()) {
 						printOfflineInvoice(doc);
 					} else {
 						loadPrintPage({
@@ -1923,7 +1923,7 @@ const submitInvoiceWrapper = async (print, callbackOverrides = {}, options = {})
 							waitForPostSubmitPayments: Boolean(printOptions.waitForPostSubmitPayments),
 							waitForInvoiceProcessing: Boolean(printOptions.waitForInvoiceProcessing),
 						});
-					} else if (isOffline()) {
+					} else if (printOptions.offline || isOffline()) {
 						printOfflineInvoice(doc);
 					} else {
 						loadPrintPage({

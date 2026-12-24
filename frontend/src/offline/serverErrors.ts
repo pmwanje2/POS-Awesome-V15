@@ -49,7 +49,7 @@ function isSignedOut(error: any): boolean {
 }
 
 /** A failed call with a status below 400 got the page of another server, for example a network sign-in. */
-function hasNoAnswer(error: any): boolean {
+export function hasNoAnswer(error: any): boolean {
 	return error?.status < 400 || NO_APPLICATION.includes(error?.status);
 }
 
