@@ -17,6 +17,7 @@ import {
 	memory,
 	retryOfflineInvoice,
 	saveOfflineCashMovement,
+	saveOfflineCustomer,
 	saveOfflineInvoice,
 	syncOfflineCashMovements,
 	syncOfflineInvoices,
@@ -546,6 +547,16 @@ describe("a waiting sale the server does not accept", () => {
 			expect(server.calls(SUBMIT)).toBe(3);
 		},
 	);
+
+	it("does not use up the attempts of a refused customer with every automatic sync", async () => {
+		await saveOfflineCustomer({ args: { customer_name: "New" } });
+		server.failure = failedCall(417, "The tax number is not valid");
+
+		await syncTimes(6, () => syncOfflineInvoices({ automatic: true }));
+
+		const [row] = await db.table("write_queue").toArray();
+		expect(row).toMatchObject({ status: "failed", retry_count: 1 });
+	});
 
 	it("uses no attempt for a cash movement while the till is locked", async () => {
 		await saveOfflineCashMovement({

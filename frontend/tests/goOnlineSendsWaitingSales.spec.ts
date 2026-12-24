@@ -49,7 +49,7 @@ import { useToastStore } from "../src/posapp/stores/toastStore";
 
 const SUBMIT = "posawesome.posawesome.api.invoices.submit_invoice";
 
-const server = { answers: true, locked: false };
+const server = { answers: true, locked: false, submitFails: false };
 let call: ReturnType<typeof vi.fn>;
 let wrapper: ReturnType<typeof shallowMount>;
 
@@ -109,7 +109,11 @@ describe(
 			delete (window as any).serverOnline;
 			server.answers = true;
 			server.locked = false;
+			server.submitFails = false;
 			call = vi.fn(async (request) => {
+				if (request?.method === SUBMIT && server.submitFails) {
+					throw { status: 502 };
+				}
 				if (request?.method === SUBMIT && server.locked) {
 					throw {
 						status: 403,
@@ -264,6 +268,109 @@ describe(
 			await waitSomeTime();
 			expect(submittedSales()).toHaveLength(1);
 			expect(navbar().props("pendingInvoices")).toBe(0);
+		});
+
+		describe("while the till stays online", () => {
+			// IndexedDB does not use these timers, so it keeps working.
+			const passMinutes = (minutes: number) =>
+				vi.advanceTimersByTimeAsync(minutes * 60_000);
+
+			beforeEach(async () => {
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+				vi.spyOn(Math, "random").mockReturnValue(0.5);
+				(globalThis as any).frappe.realtime = {
+					socket: { connected: true, connect: vi.fn() },
+					on: vi.fn(),
+					off: vi.fn(),
+				};
+				await openTill();
+			});
+
+			it("sends a sale again about every minute until the application takes it", async () => {
+				server.submitFails = true;
+				await makeSale();
+
+				await passMinutes(1.1);
+				await until(() => expect(submittedSales()).toHaveLength(1));
+				server.submitFails = false;
+				await passMinutes(1);
+
+				await until(() => expect(submittedSales()).toHaveLength(2));
+				await until(() =>
+					expect(navbar().props("pendingInvoices")).toBe(0),
+				);
+				await passMinutes(5);
+				expect(submittedSales()).toHaveLength(2);
+				expect(messages().join("\n")).not.toContain("pending for sync");
+			});
+
+			it("sends a sale that a reload interrupted", async () => {
+				await makeSale();
+				const interrupt = (minutesAgo: number) =>
+					db
+						.table("write_queue")
+						.toCollection()
+						.modify({
+							status: "syncing",
+							last_attempt_at: new Date(
+								Date.now() - minutesAgo * 60_000,
+							).toISOString(),
+						});
+				await interrupt(1);
+				await passMinutes(2);
+				// Another tab may still be sending it.
+				expect(submittedSales()).toHaveLength(0);
+
+				await interrupt(6);
+				await passMinutes(1.1);
+
+				await until(() => expect(submittedSales()).toHaveLength(1));
+			});
+
+			it("asks the server nothing while no sale is waiting", async () => {
+				call.mockClear();
+				await passMinutes(10);
+				expect(call).not.toHaveBeenCalled();
+			});
+
+			it("sends and says nothing while the till is locked", async () => {
+				useEmployeeStore().lockTerminal();
+				await makeSale();
+				await passMinutes(5);
+				expect(submittedSales()).toHaveLength(0);
+				expect(messages().join("\n")).not.toMatch(/sale|invoice/i);
+			});
+
+			it("sends and says nothing after somebody chose Go Offline", async () => {
+				await toggleOffline();
+				await makeSale();
+				await passMinutes(5);
+				expect(submittedSales()).toHaveLength(0);
+				expect(messages().join("\n")).not.toMatch(/sale|invoice/i);
+			});
+
+			it("stops when the till is closed", async () => {
+				await makeSale();
+				wrapper.unmount();
+				await passMinutes(5);
+				expect(submittedSales()).toHaveLength(0);
+			});
+
+			it("says why a sync the cashier asked for sent nothing", async () => {
+				server.submitFails = true;
+				await makeSale();
+
+				navbar().vm.$emit("sync-invoices");
+
+				await until(() =>
+					expect(messages().join("\n")).toContain(
+						"1 sale is still waiting",
+					),
+				);
+				expect(messages().join("\n")).toContain(
+					"tries again by itself",
+				);
+			});
 		});
 
 		it("asks for the PIN when only the server knows that the till is locked", async () => {
