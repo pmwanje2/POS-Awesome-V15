@@ -129,7 +129,8 @@ Rules:
   answers an HTTP request.
 - An offline till must check the server and restart the realtime connection by
   itself, with one timer and at least once a minute, unless the cashier chose
-  "Go Offline".
+  "Go Offline". The pause has a random part, so that many tills do not come back
+  in the same second.
 - While the till is not online, a red bar across every page must say so, how
   many sales are waiting, and that they have not been sent. It must not hide or
   push away an action. Nothing is sent while the cashier PIN is locked.
