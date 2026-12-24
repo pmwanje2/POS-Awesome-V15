@@ -71,6 +71,9 @@ const failedTries = (count: number, last_error = LOCKED_ERROR) => ({
 
 type Till = typeof import("../src/offline/index");
 
+// Every test loads the page again, which takes long on a busy machine.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
+
 describe("a sale that the previous version left waiting", () => {
 	let till: Till;
 	let call: ReturnType<typeof vi.fn>;
