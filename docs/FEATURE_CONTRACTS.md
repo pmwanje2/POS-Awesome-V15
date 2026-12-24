@@ -142,6 +142,9 @@ Rules:
 - A waiting sale leaves the list only when the server has submitted it. If the
   server refuses it, the cashier is told which sale and why, and a draft on the
   server does not complete it.
+- A sale that is sent later is posted at the time it was made. The server limits
+  that time to the period between the opening of the shift and now, because the
+  clock of a till can be wrong. A posting date the cashier chose is kept.
 - An attempt fails a queued entry only when the server refused that entry. A
   locked till or a missing answer does not count.
 

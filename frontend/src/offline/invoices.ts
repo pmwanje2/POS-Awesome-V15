@@ -374,7 +374,14 @@ export async function syncOfflineInvoices(): Promise<InvoiceSyncResult> {
 		const refused: RefusedSale[] = [];
 
 		for (const entry of claimedEntries) {
-			const queuedInvoice = entry.payload;
+			const queuedInvoice: AnyRecord = {
+				...entry.payload,
+				invoice: {
+					...entry.payload.invoice,
+					// The server posts the sale at this time, not at the time it arrives.
+					_posa_offline_created_at: entry.created_at,
+				},
+			};
 			try {
 				await frappe.call({
 					method: "posawesome.posawesome.api.invoices.submit_invoice",

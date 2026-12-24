@@ -314,7 +314,10 @@ export async function syncInvoiceOutboxResource(
 				"posawesome.posawesome.api.offline_sync.invoices.submit_invoice_outbox_entry",
 				{
 					client_request_id: claimed.client_request_id,
-					invoice: claimed.invoice,
+					invoice: {
+						...claimed.invoice,
+						_posa_offline_created_at: claimed.created_at,
+					},
 					data: claimed.data,
 				},
 			);

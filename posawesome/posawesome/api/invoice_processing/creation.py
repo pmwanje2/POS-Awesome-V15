@@ -59,6 +59,8 @@ import json
 import hashlib
 import time
 from contextlib import contextmanager
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from frappe.utils import money_in_words
 from frappe.utils.background_jobs import enqueue
 
@@ -73,6 +75,7 @@ FINAL_LEDGER_STATES = {STATE_SUBMITTED, STATE_POST_SUBMIT_DONE}
 AUTHORITATIVE_CASHIER_FIELD = "posa_cashier"
 CLIENT_CASHIER_KEYS = {AUTHORITATIVE_CASHIER_FIELD, "_posa_authoritative_cashier"}
 TRUSTED_SHIFT_AUDIT_KEY = "_posa_shift_reassignment_audit"
+OFFLINE_CREATED_AT_KEY = "_posa_offline_created_at"
 TRUSTED_SHIFT_SOURCES = {"offline_sync", "submitted_amendment"}
 DEADLOCK_RETRY_DELAYS = (0.08, 0.2)
 
@@ -923,6 +926,7 @@ def trusted_invoice_shift_reassignment(invoice, data, source):
         ),
         "source_invoice_name": invoice.get("name") or invoice.get("amended_from"),
         "original_opening_shift": original_shift_name or None,
+        "original_opening_start": _doc_value(original_shift, "period_start_date"),
         "original_opening_user": _doc_value(original_shift, "user"),
         "original_opening_status": _doc_value(original_shift, "status"),
         "original_closing_shift": _doc_value(original_shift, "pos_closing_shift"),
@@ -1126,6 +1130,48 @@ def _apply_manual_posting_controls(payload):
     today = _safe_date_string(nowdate())
     if posting_date and today and posting_date != today:
         payload["set_posting_time"] = 1
+
+
+def _pop_offline_sale_time(payload):
+    """Return when a till made an offline sale, in site time.
+
+    Call this before ``_apply_manual_posting_controls``: only then does
+    ``set_posting_time`` mean that the cashier chose the posting date.
+    """
+
+    created_at = payload.pop(OFFLINE_CREATED_AT_KEY, None)
+    if not created_at or cint(payload.get("set_posting_time")):
+        return None
+
+    from frappe.utils import get_system_timezone
+
+    try:
+        created_at = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return created_at.astimezone(ZoneInfo(get_system_timezone())).replace(tzinfo=None)
+
+
+def _apply_offline_sale_time(payload, sale_time, opening_shift):
+    """Post an offline sale at the time it was made, not at the time it was sent.
+
+    The time comes from the clock of the till, which can be wrong. It is never
+    later than now and never earlier than the opening of the sale's shift.
+    """
+
+    if not sale_time:
+        return
+
+    from frappe.utils import get_datetime, now_datetime
+
+    audit = getattr(frappe.flags, "posa_trusted_shift_audit", None) or {}
+    opened_at = audit.get("original_opening_start") or _doc_value(opening_shift, "period_start_date")
+    if opened_at:
+        sale_time = max(sale_time, get_datetime(opened_at))
+    sale_time = min(sale_time, now_datetime())
+    payload["posting_date"] = sale_time.strftime("%Y-%m-%d")
+    payload["posting_time"] = sale_time.strftime("%H:%M:%S")
+    payload["set_posting_time"] = 1
 
 
 def _build_fresh_invoice_payload(data, doctype):
@@ -1499,6 +1545,7 @@ def update_invoice(data):
     if not doctype_supports_client_request_id(data.get("doctype") or "Sales Invoice"):
         strip_invoice_client_request_id(data)
     _sanitize_delivery_dates(data)
+    offline_sale_time = _pop_offline_sale_time(data)
     _apply_manual_posting_controls(data)
     _strip_client_freebies_from_payload(data)
     # Determine doctype based on POS Profile setting. Submitted-invoice
@@ -1511,7 +1558,8 @@ def update_invoice(data):
     ignore_pricing_rule = 1 if cint(data.get("is_return")) else profile_ignore_pricing_rule
     # Never trust a stale/client-edited copy of this POS Profile setting.
     data["ignore_pricing_rule"] = ignore_pricing_rule
-    _validate_invoice_opening_shift(profile_doc, data, required=True)
+    opening_shift_doc = _validate_invoice_opening_shift(profile_doc, data, required=True)
+    _apply_offline_sale_time(data, offline_sale_time, opening_shift_doc)
     forced_doctype = data.pop("_force_invoice_doctype", None)
     doctype = "Sales Invoice"
     if forced_doctype in {"Sales Invoice", "POS Invoice"}:
@@ -1780,6 +1828,7 @@ def _submit_invoice_once(invoice, data, submit_in_background=False):
     _strip_client_cashier_identity(invoice, data)
     client_request_id = normalize_invoice_request_identity(invoice, data)
     _sanitize_delivery_dates(invoice)
+    offline_sale_time = _pop_offline_sale_time(invoice)
     _apply_manual_posting_controls(invoice)
     submit_in_background = cint(submit_in_background)
     _strip_client_freebies_from_payload(invoice)
@@ -1841,6 +1890,7 @@ def _submit_invoice_once(invoice, data, submit_in_background=False):
         allow_closed_replay=final_replay,
         required=not final_replay,
     )
+    _apply_offline_sale_time(invoice, offline_sale_time, opening_shift_doc)
     replay_response = _ledger_final_replay_response(ledger_doc)
     if replay_response:
         return replay_response
