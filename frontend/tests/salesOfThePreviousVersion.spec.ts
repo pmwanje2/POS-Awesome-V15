@@ -261,6 +261,28 @@ describe("a sale that the previous version left waiting", () => {
 		expect(await row()).toMatchObject(sending);
 	});
 
+	it("is not sent after a refusal, also not when the other tab never finishes", async () => {
+		const sending = { status: "syncing", last_attempt_at: minutesAgo(1) };
+		await updateTillWith(
+			entryOfPreviousVersion({
+				...failedTries(1, REFUSED_ERROR),
+				...sending,
+			}),
+		);
+		await till.syncOfflineInvoices();
+		expect(await row()).toMatchObject(sending);
+		// The cashier can decide only when no tab sends the sale any more.
+		expect(till.getUndecidedOfflineInvoiceCount()).toBe(0);
+
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+		await till.syncOfflineInvoices({ automatic: true });
+		await till.syncOfflineInvoices();
+
+		expect(submissions()).toEqual([]);
+		expect(await row()).toMatchObject({ status: "dead_letter" });
+		expect(till.getUndecidedOfflineInvoiceCount()).toBe(1);
+	});
+
 	it("is not sent again if the previous version had sent it", async () => {
 		await updateTillWith(entryOfPreviousVersion({ status: "synced" }));
 
