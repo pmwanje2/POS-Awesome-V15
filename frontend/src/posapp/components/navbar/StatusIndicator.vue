@@ -133,12 +133,7 @@ const statusColor = computed(() => {
 		return "orange";
 	}
 
-	// For IP hosts (localhost, 127.0.0.1, IP addresses), prioritize network status
-	if (props.isIpHost) {
-		return props.networkOnline ? "green" : "red";
-	}
-
-	// For domain hosts, require both network and server connectivity
+	// Green means the same as the text "Online"
 	if (props.networkOnline && props.serverOnline) {
 		return "green";
 	}
@@ -171,11 +166,6 @@ const statusIcon = computed(() => {
 	// Show loading icon when connecting
 	if (props.serverConnecting) {
 		return "mdi-wifi-sync";
-	}
-
-	// For IP hosts, show based on network status
-	if (props.isIpHost) {
-		return props.networkOnline ? "mdi-wifi" : "mdi-wifi-off";
 	}
 
 	// Full connectivity
@@ -225,10 +215,6 @@ const statusText = computed(() => {
 
 	if (!props.networkOnline) {
 		return __(`No Internet Connection (${hostType}: ${hostname})`);
-	}
-
-	if (props.isIpHost) {
-		return __(`Connected to ${hostname}`);
 	}
 
 	if (props.serverOnline) {

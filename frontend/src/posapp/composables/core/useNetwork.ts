@@ -79,14 +79,20 @@ function createTimeoutSignal(timeoutMs: number) {
 	};
 }
 
-async function fetchWithTimeout(
-	input: RequestInfo | URL,
-	init: RequestInit,
-	timeoutMs: number,
-) {
-	const timeout = createTimeoutSignal(timeoutMs);
+/**
+ * Asks the application itself. The web server in front of it still delivers files while
+ * the application is down, and a network sign-in answers every address with its own page.
+ */
+async function isServerAnswering() {
+	const timeout = createTimeoutSignal(SERVER_TIMEOUT);
 	try {
-		return await fetch(input, { ...init, signal: timeout.signal });
+		const response = await fetch("/api/method/ping", {
+			cache: "no-store",
+			signal: timeout.signal,
+		});
+		return response.ok && (await response.json())?.message === "pong";
+	} catch {
+		return false;
 	} finally {
 		timeout.dispose();
 	}
@@ -199,16 +205,7 @@ export async function checkNetworkConnectivity(
 		let isConnected = false;
 		let isInternetReachable = false;
 
-		// Ask the application itself. The web server in front of it still
-		// delivers static files while the application is down.
-		const serverCheck = fetchWithTimeout(
-			"/api/method/ping",
-			{ cache: "no-store" },
-			SERVER_TIMEOUT,
-		).then(
-			(response) => response.status < 500,
-			() => false,
-		);
+		const serverCheck = isServerAnswering();
 
 		const externalCheck = (async () => {
 			try {
