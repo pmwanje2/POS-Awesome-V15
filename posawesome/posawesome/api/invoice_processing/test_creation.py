@@ -1692,6 +1692,44 @@ class TestManualPostingDatePreservation(unittest.TestCase):
             "2026-03-02",
         )
 
+    def test_saving_a_draft_again_updates_the_draft_of_the_same_request(self):
+        draft = self._build_invoice_doc(name="ACC-SINV-0001", posa_client_request_id="sale-1")
+        original_find_invoice = self.creation.find_invoice_by_client_request_id
+        self.addCleanup(
+            setattr, self.creation, "find_invoice_by_client_request_id", original_find_invoice
+        )
+        self.creation.find_invoice_by_client_request_id = (
+            lambda request_id, **_scope: draft if request_id == "sale-1" else None
+        )
+
+        def get_doc(*args):
+            self.assertEqual(args, ("Sales Invoice", "ACC-SINV-0001"), "a second document was made")
+            return draft
+
+        self.creation.frappe.get_doc = get_doc
+        self.creation.frappe.db.exists = lambda _doctype, name: name == "ACC-SINV-0001"
+        self.creation.frappe.db.get_value = lambda *args, **kwargs: 0
+        self.creation.frappe.get_cached_value = lambda *args, **kwargs: 0
+        self.creation._save_draft_with_latest_timestamp = lambda doc: doc
+
+        result = self.creation.update_invoice(
+            json.dumps(
+                {
+                    "doctype": "Sales Invoice",
+                    "pos_profile": "Main POS",
+                    "company": "Test Company",
+                    "currency": "USD",
+                    "customer": "CUST-0001",
+                    "posting_date": "2026-03-21",
+                    "posa_client_request_id": "sale-1",
+                    "items": [],
+                    "payments": [],
+                }
+            )
+        )
+
+        self.assertEqual(result["name"], "ACC-SINV-0001")
+
     def test_offline_sale_with_an_unreadable_time_is_still_accepted(self):
         self.assertEqual(
             self._send_offline_sale(_posa_offline_created_at="yesterday"),

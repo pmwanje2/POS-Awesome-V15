@@ -3,6 +3,7 @@
 import "fake-indexeddb/auto";
 
 import { shallowMount } from "@vue/test-utils";
+import { createPinia, setActivePinia } from "pinia";
 import { defineComponent, h, nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -24,6 +25,8 @@ import {
 import { syncInvoiceOutboxResource } from "../src/offline/invoiceOutbox";
 import OfflineInvoicesDialog from "../src/posapp/components/OfflineInvoices.vue";
 import { useQueueMetrics } from "../src/posapp/composables/runtime/useQueueMetrics";
+import { useEmployeeStore } from "../src/posapp/stores/employeeStore";
+import { useSyncStore } from "../src/posapp/stores/syncStore";
 
 const SUBMIT = "posawesome.posawesome.api.invoices.submit_invoice";
 const SAVE_DRAFT = "posawesome.posawesome.api.invoices.update_invoice";
@@ -53,6 +56,7 @@ function createServer() {
 		documents,
 		failure: null as ReturnType<typeof failedCall> | null,
 		draftFailure: null as ReturnType<typeof failedCall> | null,
+		losesDraftAnswer: false,
 		call: vi.fn(async ({ method, args }: any) => {
 			if (method === SUBMIT) {
 				if (server.failure) throw server.failure;
@@ -68,12 +72,12 @@ function createServer() {
 			if (method === SAVE_DRAFT) {
 				if (server.draftFailure) throw server.draftFailure;
 				const id = args.data.posa_client_request_id;
-				if (documents.has(id)) throw failedCall(409, "Duplicate entry");
-				const document = {
+				const document = documents.get(id) || {
 					name: `INV-${documents.size + 1}`,
 					docstatus: 0,
 				};
 				documents.set(id, document);
+				if (server.losesDraftAnswer) throw failedCall(0);
 				return { message: document };
 			}
 			if (server.failure) throw server.failure;
@@ -87,7 +91,7 @@ function createServer() {
 	return server;
 }
 
-function makeSale(id = "sale-1") {
+function makeSale(id = "sale-1", item: Record<string, unknown> = {}) {
 	return saveOfflineInvoice({
 		invoice: {
 			customer: "CUST-1",
@@ -95,7 +99,9 @@ function makeSale(id = "sale-1") {
 			currency: "USD",
 			grand_total: 25,
 			posa_client_request_id: id,
-			items: [{ item_code: "ITEM-1", item_name: "Item 1", qty: 1 }],
+			items: [
+				{ item_code: "ITEM-1", item_name: "Item 1", qty: 1, ...item },
+			],
 		},
 		data: { idempotency_key: id },
 	});
@@ -116,6 +122,7 @@ describe("a waiting sale the server does not accept", () => {
 		memory.offline_invoices = [];
 		memory.offline_cash_movements = [];
 		vi.spyOn(console, "error").mockImplementation(() => {});
+		setActivePinia(createPinia());
 		server = createServer();
 		vi.stubGlobal("frappe", { call: server.call });
 		vi.stubGlobal("__", (text: string) => text);
@@ -173,7 +180,9 @@ describe("a waiting sale the server does not accept", () => {
 			toastStore,
 		});
 
-		for (let count = 0; count < 5; count += 1) await metrics.syncQueues();
+		for (let count = 0; count < 5; count += 1) {
+			await metrics.syncQueues({ requested: true });
+		}
 
 		const [message] = toastStore.show.mock.lastCall!;
 		expect(message.detail).toContain("no longer sent");
@@ -292,6 +301,75 @@ describe("a waiting sale the server does not accept", () => {
 		]);
 		expect(server.calls(SAVE_DRAFT)).toBe(1);
 		expect(getPendingOfflineInvoiceCount()).toBe(0);
+	});
+
+	it("is one sale when the answer to its draft was lost", async () => {
+		await makeSale();
+		server.failure = failedCall(417, REASON);
+		server.losesDraftAnswer = true;
+		await syncOfflineInvoices();
+		server.losesDraftAnswer = false;
+
+		await syncOfflineInvoices();
+		expect(getOfflineInvoices()[0]).toMatchObject({
+			server_draft: "INV-1",
+			last_error: REASON,
+		});
+
+		server.failure = null;
+		await syncOfflineInvoices();
+		expect([...server.documents.values()]).toEqual([
+			{ name: "INV-1", docstatus: 1 },
+		]);
+	});
+
+	it("loses an attempt only when the cashier asks or some time has passed", async () => {
+		useEmployeeStore().applyTerminalState({
+			locked: false,
+			active_cashier: "cashier@example.com",
+		});
+		await makeSale();
+		server.failure = failedCall(417, REASON);
+		server.draftFailure = failedCall(417, "No draft");
+		const metrics = useQueueMetrics({
+			getCacheUsageEstimate: async () => ({}),
+			syncOfflineInvoices,
+		});
+		await metrics.syncQueues();
+		expect(server.calls(SUBMIT)).toBe(1);
+
+		// Opening a draft starts the sync of the store, a reconnect the other.
+		await useSyncStore().syncPendingInvoices();
+		await metrics.syncQueues();
+		expect(server.calls(SUBMIT)).toBe(1);
+
+		await metrics.syncQueues({ requested: true });
+		expect(server.calls(SUBMIT)).toBe(2);
+
+		await db
+			.table("write_queue")
+			.toCollection()
+			.modify({
+				last_attempt_at: new Date(
+					Date.now() - 16 * 60_000,
+				).toISOString(),
+			});
+		await useSyncStore().syncPendingInvoices();
+		expect(server.calls(SUBMIT)).toBe(3);
+		expect(getOfflineInvoices()[0].retry_count).toBe(3);
+	});
+
+	it("leaves the stock list ready for the next offline sale after a sync", async () => {
+		memory.local_stock_cache = { "ITEM-1": { actual_qty: 5 } };
+		memory.stock_cache_ready = true;
+		await makeSale("sale-1", { is_stock_item: 1 });
+		await syncOfflineInvoices();
+		expect(getPendingOfflineInvoiceCount()).toBe(0);
+
+		await makeSale("sale-2", { is_stock_item: 1 });
+
+		expect(getPendingOfflineInvoiceCount()).toBe(1);
+		expect(memory.stock_cache_ready).toBe(true);
 	});
 
 	it("can still be sent after more than five refusals", async () => {
