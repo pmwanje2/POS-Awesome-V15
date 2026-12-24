@@ -89,6 +89,8 @@ describe("a till comes back online by itself", () => {
 		vi.useFakeTimers();
 		vi.spyOn(console, "log").mockImplementation(() => {});
 		vi.spyOn(console, "warn").mockImplementation(() => {});
+		// The longest pause, so that the tests below can count on it.
+		vi.spyOn(Math, "random").mockReturnValue(1);
 	});
 
 	afterEach(() => {
@@ -195,6 +197,39 @@ describe("a till comes back online by itself", () => {
 		window.dispatchEvent(new Event("offline"));
 		await run(50);
 		expect(checks[0]).toBeLessThanOrEqual(15);
+	});
+
+	it("spreads the checks of many tills that lost the server together", async () => {
+		let draws = 0;
+		vi.mocked(Math.random).mockImplementation(() => (draws++ * 0.37) % 1);
+		const start = Date.now();
+		const checks: number[][] = Array.from({ length: 20 }, () => []);
+		const tills = checks.map((times) => {
+			const serverOnline = ref(true);
+			return createTill({
+				serverOnline,
+				checkNetworkConnectivity: async () => {
+					times.push(Date.now() - start);
+					serverOnline.value = false;
+				},
+			});
+		});
+		tills.forEach(({ lifecycle }) => lifecycle.start());
+
+		await vi.advanceTimersByTimeAsync(10 * MINUTE);
+		tills.forEach(({ lifecycle }) => lifecycle.stop());
+
+		const perSecond = new Map<number, number>();
+		for (const time of checks.flat().filter((time) => time > MINUTE)) {
+			const second = Math.floor(time / SECOND);
+			perSecond.set(second, (perSecond.get(second) || 0) + 1);
+		}
+		expect(Math.max(...perSecond.values())).toBeLessThanOrEqual(5);
+		for (const times of checks) {
+			const pauses = times.slice(1).map((time, i) => time - times[i]!);
+			expect(Math.min(...pauses)).toBeGreaterThanOrEqual(7.5 * SECOND);
+			expect(Math.max(...pauses)).toBeLessThanOrEqual(MINUTE);
+		}
 	});
 
 	it("keeps watching the server while the realtime connection is gone", async () => {
