@@ -93,6 +93,22 @@ describe("a copy of an online sale that an earlier start left behind", () => {
 		expect(getOfflineInvoices()).toEqual([]);
 	});
 
+	it("is named when somebody cancelled the sale on the server", async () => {
+		await leaveCopy();
+		onServer = { name: "INV-1", docstatus: 2 };
+
+		const result = await syncOfflineInvoices({ automatic: true });
+
+		expect(result.refused).toEqual([
+			expect.objectContaining({
+				requestId: "sale-1",
+				cancelledInvoice: "INV-1",
+			}),
+		]);
+		expect(await db.table("invoice_outbox").count()).toBe(0);
+		expect(getOfflineInvoices()).toEqual([]);
+	});
+
 	it.each(["pending", "retrying", "syncing", "dead_letter"])(
 		"is shown to the cashier and not sent when the server does not have the sale (%s)",
 		async (status) => {

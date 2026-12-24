@@ -94,7 +94,8 @@ function createServer() {
 					name: `INV-${documents.size + 1}`,
 					docstatus: 0,
 				};
-				document.docstatus = 1;
+				// A cancelled sale stays cancelled.
+				if (document.docstatus !== 2) document.docstatus = 1;
 				documents.set(id, document);
 				return { message: document };
 			}
@@ -195,6 +196,29 @@ describe("a waiting sale the server does not accept", () => {
 		expect(message.detail).toContain(REASON);
 		expect(message.detail).toContain("INV-1");
 		expect(message.detail).toContain("Sync Offline Sales");
+		expect(message.timeout).toBe(-1);
+	});
+
+	it("leaves the list when it was cancelled on the server, and the cashier is told", async () => {
+		await makeSale();
+		server.documents.set("sale-1", { name: "INV-1", docstatus: 2 });
+		const toastStore = { show: vi.fn() };
+		const metrics = useQueueMetrics({
+			getCacheUsageEstimate: async () => ({}),
+			syncOfflineInvoices,
+			toastStore,
+		});
+
+		await metrics.syncQueues();
+
+		expect(getPendingOfflineInvoiceCount()).toBe(0);
+		expect(toastStore.show).toHaveBeenCalledTimes(1);
+		const [message] = toastStore.show.mock.lastCall!;
+		expect(message.title).toBe(
+			"Sale to Walk-In (USD 25) was cancelled on the server",
+		);
+		expect(message.detail).toContain("INV-1");
+		expect(message.detail).toContain("not entered again");
 		expect(message.timeout).toBe(-1);
 	});
 
