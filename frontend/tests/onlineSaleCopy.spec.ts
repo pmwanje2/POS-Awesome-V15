@@ -57,7 +57,13 @@ describe("the copy of a sale that is submitted online", () => {
 
 	function sell(
 		answers: Record<string, Answer>,
-		{ background = 0, type = "Invoice", invoice = {}, print = false } = {},
+		{
+			background = 0,
+			type = "Invoice",
+			invoice = {},
+			print = false,
+			stores = {},
+		} = {},
 	) {
 		const call = frappeCall(answers);
 		vi.stubGlobal("frappe", { call, utils: { play_sound: vi.fn() } });
@@ -80,7 +86,7 @@ describe("the copy of a sale that is submitted online", () => {
 			stockSettings: ref({}),
 			invoiceType: ref(type),
 			formatFloat: (value) => Number(value || 0),
-			stores: { toastStore: { show } },
+			stores: { toastStore: { show }, ...stores },
 			isCashback: ref(false),
 			paidChange: ref(0),
 			creditChange: ref(0),
@@ -277,6 +283,35 @@ describe("the copy of a sale that is submitted online", () => {
 
 		expect(getOfflineInvoices()).toHaveLength(1);
 		expect(await copies()).toEqual(NO_COPIES);
+	});
+
+	it("looks new to the other tabs when the sale is sent again after the PIN", async () => {
+		const answers: Record<string, Answer> = {
+			[SUBMIT]: { status: 403, reason: "This POS terminal is locked." },
+		};
+		const outbox = db.table("invoice_outbox");
+		let sentAgainAt = "";
+		const requestTerminalUnlock = vi.fn(async () => {
+			await outbox.toCollection().modify({ updated_at: "2026-09-04" });
+			answers[SUBMIT] = { message: { name: "INV-1", docstatus: 1 } };
+			return true;
+		});
+		const wasSent = sell(answers, {
+			stores: { employeeStore: { requestTerminalUnlock } },
+		});
+		const frappeCallOfTheSale = (frappe as any).call;
+		(frappe as any).call = async (request: any) => {
+			if (answers[SUBMIT].message) {
+				const [copy] = await outbox.toArray();
+				sentAgainAt = copy?.updated_at;
+			}
+			return frappeCallOfTheSale(request);
+		};
+		await wasSent;
+
+		expect(requestTerminalUnlock).toHaveBeenCalledTimes(1);
+		expect(sentAgainAt > "2026-09-05").toBe(true);
+		await untilNoCopies();
 	});
 
 	it("is not made for an order, which must never become a sale", async () => {

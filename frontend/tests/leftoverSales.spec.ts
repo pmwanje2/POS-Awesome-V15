@@ -11,8 +11,6 @@ import {
 	getUndecidedOfflineInvoiceCount,
 	initPromise,
 	memory,
-	persistInvoiceIntentJournal,
-	removeInvoiceOutboxEntry,
 	retryOfflineInvoice,
 	setInvoiceOutboxMode,
 	syncOfflineInvoices,
@@ -47,9 +45,12 @@ describe("a copy of an online sale that an earlier start left behind", () => {
 
 	async function leaveCopy(entry = sale(), changes = {}) {
 		const row = await enqueueInvoiceOutboxEntry(entry);
-		await db
-			.table("invoice_outbox")
-			.put({ ...row, created_at: MADE_AT, ...changes });
+		await db.table("invoice_outbox").put({
+			...row,
+			created_at: MADE_AT,
+			updated_at: MADE_AT,
+			...changes,
+		});
 	}
 
 	beforeEach(async () => {
@@ -178,16 +179,14 @@ describe("a copy of an online sale that an earlier start left behind", () => {
 		expect(getUndecidedOfflineInvoiceCount()).toBe(1);
 	});
 
-	it("is left alone while this page is still submitting the sale", async () => {
-		persistInvoiceIntentJournal(sale());
-		await leaveCopy();
+	it("is left alone while this or another tab may still be sending the sale", async () => {
+		await leaveCopy(sale(), { updated_at: new Date().toISOString() });
 
 		await syncOfflineInvoices();
 		expect(call).not.toHaveBeenCalled();
 		expect(await db.table("invoice_outbox").count()).toBe(1);
 
-		await removeInvoiceOutboxEntry("sale-1");
-		await leaveCopy();
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 121_000);
 		await syncOfflineInvoices();
 		expect(calls(FIND)).toHaveLength(1);
 	});
