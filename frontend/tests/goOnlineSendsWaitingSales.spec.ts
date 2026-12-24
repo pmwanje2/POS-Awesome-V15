@@ -44,6 +44,7 @@ import {
 import Navbar from "../src/posapp/components/Navbar.vue";
 import DefaultLayout from "../src/posapp/layouts/DefaultLayout.vue";
 import { useEmployeeStore } from "../src/posapp/stores/employeeStore";
+import { useSyncStore } from "../src/posapp/stores/syncStore";
 import { useToastStore } from "../src/posapp/stores/toastStore";
 
 const SUBMIT = "posawesome.posawesome.api.invoices.submit_invoice";
@@ -58,10 +59,20 @@ const submittedSales = () =>
 const messages = () =>
 	useToastStore().history.map((entry) => `${entry.title} ${entry.detail}`);
 
-async function openTill() {
-	wrapper = shallowMount(DefaultLayout, {
-		global: { mocks: { __: (text: string) => text } },
+const enterPin = () =>
+	useEmployeeStore().applyTerminalState({
+		locked: false,
+		active_cashier: "cashier",
 	});
+
+async function openTill({ locked = false } = {}) {
+	wrapper = shallowMount(DefaultLayout, {
+		global: {
+			mocks: { __: (text: string) => text },
+			stubs: { ConnectionBanner: false },
+		},
+	});
+	if (!locked) enterPin();
 	await vi.waitFor(() =>
 		expect(navbar().props("serverConnecting")).toBe(false),
 	);
@@ -223,22 +234,46 @@ describe("going online again after choosing Go Offline", () => {
 		expect(messages().join("\n")).not.toContain("No sales were sent");
 	});
 
-	it("sends the waiting sale when the cashier has entered the PIN", async () => {
-		await openTill();
-		await makeSale();
+	it("sends nothing while the PIN is locked, and the waiting sale once it is entered", async () => {
 		server.locked = true;
+		await openTill({ locked: true });
+		await makeSale();
+		await toggleOffline();
+		await toggleOffline();
+		await vi.waitFor(() =>
+			expect(navbar().props("serverOnline")).toBe(true),
+		);
 		navbar().vm.$emit("sync-invoices");
-		await vi.waitFor(() => expect(submittedSales()).toHaveLength(1));
+		await useSyncStore().syncPendingInvoices();
 		await waitSomeTime();
+		expect(submittedSales()).toHaveLength(0);
+		expect(messages().join("\n")).toContain("the till is locked");
+		expect(messages().join("\n")).toContain("Enter the cashier PIN");
 
 		server.locked = false;
-		useEmployeeStore().applyTerminalState({
-			locked: false,
-			active_cashier: "cashier",
-		});
+		enterPin();
 
-		await vi.waitFor(() => expect(submittedSales()).toHaveLength(2));
+		await vi.waitFor(() => expect(submittedSales()).toHaveLength(1));
 		await waitSomeTime();
+		expect(submittedSales()).toHaveLength(1);
 		expect(navbar().props("pendingInvoices")).toBe(0);
+	});
+
+	it("shows the warning across the screen until the sales can be sent again", async () => {
+		await openTill();
+		const banner = () => wrapper.find('[data-test="connection-banner"]');
+		expect(banner().exists()).toBe(false);
+
+		await toggleOffline();
+		await makeSale();
+		await useSyncStore().updatePendingCount();
+		await wrapper.vm.$nextTick();
+		expect(banner().text()).toContain("OFFLINE");
+		expect(banner().text()).toContain("1 sale waiting");
+
+		await toggleOffline();
+		await vi.waitFor(() => expect(banner().exists()).toBe(false));
+		await vi.waitFor(() => expect(submittedSales()).toHaveLength(1));
+		await waitSomeTime();
 	});
 });

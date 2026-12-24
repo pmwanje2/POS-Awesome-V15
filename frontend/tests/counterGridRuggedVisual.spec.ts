@@ -38,6 +38,14 @@ describe("Counter Grid rugged visual contract", () => {
 		expect(actions).toContain("--counter-rugged-red: #dc343d");
 	});
 
+	it("leaves room for the offline warning, so that it hides no action", () => {
+		const shell = source("components", "pos", "shell", "Pos.vue");
+
+		expect(shell).toContain(
+			"height: calc(100dvh - 64px - var(--connection-banner-height, 0px))",
+		);
+	});
+
 	it("gives the invoice and pharmacy tables crisp cells and a saturated active row", () => {
 		const table = source(
 			"components",
