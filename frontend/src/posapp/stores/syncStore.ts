@@ -27,6 +27,7 @@ import {
 import type { InvoiceSyncResult } from "../../offline/invoices";
 import { useSyncCoordinator } from "../../offline/sync/useSyncCoordinator";
 import { showRefusedSales } from "../utils/refusedSales";
+import { useEmployeeStore } from "./employeeStore";
 import { useToastStore } from "./toastStore.js";
 
 export const useSyncStore = defineStore("sync", {
@@ -61,7 +62,7 @@ export const useSyncStore = defineStore("sync", {
 				this.updatePendingCount();
 			}
 
-			if (isOffline()) {
+			if (isOffline() || useEmployeeStore().isLocked) {
 				return;
 			}
 

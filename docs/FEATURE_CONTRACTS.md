@@ -130,6 +130,9 @@ Rules:
 - An offline till must check the server and restart the realtime connection by
   itself, with one timer and at least once a minute, unless the cashier chose
   "Go Offline".
+- While the till is not online, a red bar across every page must say so, how
+  many sales are waiting, and that they have not been sent. It must not hide or
+  push away an action. Nothing is sent while the cashier PIN is locked.
 - While sales are stored only on the till, the navbar must always show how many
   are waiting. A sync the cashier asked for must never be skipped silently.
 - Nothing may delete the POS database or its journals while sales, payments,

@@ -40,6 +40,13 @@
 				@refresh-cache-usage="handleRefreshCacheUsage"
 				@update-after-delete="handleUpdateAfterDelete"
 			/>
+			<ConnectionBanner
+				:network-online="networkOnline"
+				:server-online="serverOnline"
+				:server-connecting="serverConnecting"
+				:manual-offline="manualOffline"
+				:pending-invoices="pendingInvoicesCount"
+			/>
 			<v-snackbar
 				v-model="bootstrapSnackbarVisible"
 				:timeout="8000"
@@ -84,6 +91,7 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch, getCurrentInstance } from "vue";
 // Note paths updated to be relative to layouts/ directory
 import Navbar from "../components/Navbar.vue";
+import ConnectionBanner from "../components/navbar/ConnectionBanner.vue";
 import ClosingDialog from "../components/pos/shell/ClosingDialog.vue";
 import AppLoadingOverlay from "../components/ui/LoadingOverlay.vue";
 import UpdatePrompt from "../components/ui/UpdatePrompt.vue";
@@ -279,6 +287,7 @@ const queueMetrics = useQueueMetrics({
 	syncOfflineCashMovements,
 	isOffline,
 	isManualOffline: getIsManualOffline,
+	isLocked: () => employeeStore.isLocked,
 	syncStore,
 	toastStore,
 	translate: __,
@@ -897,7 +906,7 @@ watch(
 watch(
 	() => employeeStore.isLocked,
 	(isLocked) => {
-		// The server refuses sales while the till is locked.
+		// Nothing is sent while the till is locked.
 		if (!isLocked) void handleSyncInvoices();
 	},
 );

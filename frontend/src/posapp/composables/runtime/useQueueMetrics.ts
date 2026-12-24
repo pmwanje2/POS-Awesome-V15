@@ -24,6 +24,7 @@ type UseQueueMetricsOptions = {
 	syncOfflineCashMovements?: () => Promise<any>;
 	isOffline?: () => boolean;
 	isManualOffline?: () => boolean;
+	isLocked?: () => boolean;
 	syncStore?: SyncStoreLike;
 	toastStore?: ToastStoreLike;
 	translate?: (message: string, args?: any[]) => string;
@@ -54,16 +55,21 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 	}
 
 	function showSyncSkipped() {
+		let title = "No sales were sent: the till is locked";
+		let detail =
+			"Enter the cashier PIN. The till then sends the waiting sales by itself.";
+		if (options.isManualOffline?.()) {
+			title = "No sales were sent: you chose to work offline";
+			detail =
+				'Choose "Go Online". The till then sends the waiting sales by itself.';
+		} else if (options.isOffline?.()) {
+			title = "No sales were sent: the till is offline";
+			detail =
+				"Check the internet connection. The till sends the waiting sales by itself as soon as the server answers.";
+		}
 		options.toastStore?.show?.({
-			...(options.isManualOffline?.()
-				? {
-						title: "No sales were sent: you chose to work offline",
-						detail: 'Choose "Go Online". The till then sends the waiting sales by itself.',
-					}
-				: {
-						title: "No sales were sent: the till is offline",
-						detail: "Check the internet connection. The till sends the waiting sales by itself as soon as the server answers.",
-					}),
+			title,
+			detail,
 			color: "warning",
 			timeout: 10000,
 		});
@@ -86,7 +92,7 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 				color: "warning",
 			});
 		}
-		if (options.isOffline?.()) {
+		if (options.isOffline?.() || options.isLocked?.()) {
 			if (requested) showSyncSkipped();
 			return;
 		}
