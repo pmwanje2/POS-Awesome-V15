@@ -1,3 +1,4 @@
+import datetime
 import importlib.util
 import json
 import pathlib
@@ -1590,6 +1591,112 @@ class TestManualPostingDatePreservation(unittest.TestCase):
         self.assertEqual(invoice_doc.posting_date, "2026-03-19")
         self.assertEqual(invoice_doc.set_posting_time, 1)
         self.assertEqual(result["status"], 1)
+
+    def _send_offline_sale(self, method="submit_invoice", **payload):
+        """Send a sale made on a till in UTC+5 while the server clock shows 21 March, 18:00."""
+        utils = sys.modules["frappe.utils"]
+        utils.get_system_timezone = lambda: "Asia/Karachi"
+        utils.now_datetime = lambda: datetime.datetime(2026, 3, 21, 18, 0)
+        utils.get_datetime = lambda value: value
+        opening_shift = AttrDict(
+            name="POS-OPEN-0001", period_start_date=datetime.datetime(2026, 3, 20, 8, 0)
+        )
+        self.creation._validate_invoice_opening_shift = lambda *args, **kwargs: opening_shift
+
+        invoice_doc = self._build_invoice_doc(name="ACC-SINV-0001", set_posting_time=0)
+        invoice_doc.submit = lambda: setattr(invoice_doc, "docstatus", 1)
+
+        def fake_get_doc(*args):
+            if len(args) == 1:
+                invoice_doc.update(args[0])
+            return invoice_doc
+
+        self.creation.frappe.db.exists = lambda doctype, name: name == "ACC-SINV-0001"
+        self.creation.frappe.db.get_value = lambda *args, **kwargs: 0
+        self.creation.frappe.get_value = lambda *args, **kwargs: 0
+        self.creation.frappe.get_cached_value = lambda *args, **kwargs: 0
+        self.creation.frappe.get_doc = fake_get_doc
+        self.creation._save_draft_with_latest_timestamp = lambda doc: doc
+        self.creation._apply_invoice_gift_card_settlement = lambda *args, **kwargs: None
+        self.creation._process_post_submit_payments = lambda *args, **kwargs: None
+
+        invoice = {
+            "doctype": "Sales Invoice",
+            "pos_profile": "Main POS",
+            "company": "Test Company",
+            "currency": "USD",
+            "customer": "CUST-0001",
+            "posting_date": "2026-03-21",
+            "items": [],
+            "payments": [],
+            **payload,
+        }
+        if method == "submit_invoice":
+            invoice["name"] = "ACC-SINV-0001"
+            self.creation.submit_invoice(json.dumps(invoice), json.dumps({}))
+        else:
+            self.creation.update_invoice(json.dumps(invoice))
+        return (
+            invoice_doc.get("posting_date"),
+            invoice_doc.get("posting_time"),
+            invoice_doc.get("set_posting_time"),
+        )
+
+    def test_offline_sale_keeps_the_time_it_was_made(self):
+        for method in ("submit_invoice", "update_invoice"):
+            with self.subTest(method=method):
+                self.assertEqual(
+                    self._send_offline_sale(
+                        method, _posa_offline_created_at="2026-03-21T04:12:34.567Z"
+                    ),
+                    ("2026-03-21", "09:12:34", 1),
+                )
+
+    def test_offline_sale_sent_the_next_day_keeps_its_date_and_time(self):
+        self.assertEqual(
+            self._send_offline_sale(
+                posting_date="2026-03-20", _posa_offline_created_at="2026-03-20T15:30:00.000Z"
+            ),
+            ("2026-03-20", "20:30:00", 1),
+        )
+
+    def test_offline_sale_is_never_dated_in_the_future(self):
+        self.assertEqual(
+            self._send_offline_sale(_posa_offline_created_at="2027-01-01T00:00:00.000Z"),
+            ("2026-03-21", "18:00:00", 1),
+        )
+
+    def test_offline_sale_is_never_dated_before_the_shift_opened(self):
+        self.assertEqual(
+            self._send_offline_sale(_posa_offline_created_at="1970-01-01T00:00:00.000Z"),
+            ("2026-03-20", "08:00:00", 1),
+        )
+
+    def test_offline_sale_moved_to_a_new_shift_keeps_the_limit_of_its_own_shift(self):
+        self.creation.frappe.flags.posa_trusted_shift_audit = {
+            "original_opening_start": datetime.datetime(2026, 3, 19, 8, 0)
+        }
+        self.addCleanup(delattr, self.creation.frappe.flags, "posa_trusted_shift_audit")
+        self.assertEqual(
+            self._send_offline_sale(_posa_offline_created_at="2026-03-19T10:00:00.000Z"),
+            ("2026-03-19", "15:00:00", 1),
+        )
+
+    def test_offline_sale_keeps_a_posting_date_the_cashier_chose(self):
+        self.assertEqual(
+            self._send_offline_sale(
+                posting_date="2026-03-02",
+                set_posting_time=1,
+                _posa_offline_created_at="2026-03-21T04:12:34.567Z",
+            )[0],
+            "2026-03-02",
+        )
+
+    def test_offline_sale_with_an_unreadable_time_is_still_accepted(self):
+        self.assertEqual(
+            self._send_offline_sale(_posa_offline_created_at="yesterday"),
+            ("2026-03-21", None, 0),
+        )
 
     def test_submit_invoice_recalculates_existing_draft_with_non_inclusive_pos_tax(self):
         tax_row = {
