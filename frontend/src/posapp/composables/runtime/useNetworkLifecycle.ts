@@ -157,9 +157,12 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 	 * slowing down to RECHECK_MAX_MS. Without a realtime connection nothing would
 	 * report a lost server, so an online till keeps asking as well. Frappe's socket
 	 * client gives up after three attempts, so the connection is restarted here.
+	 * Each pause is shortened by a random part, because tills that lose the server
+	 * together would otherwise all come back in the same second.
 	 */
 	function scheduleRecheck() {
 		clearRecheck();
+		const pause = recheckDelay * (0.5 + Math.random() / 2);
 		recheckTimer = setTimeout(() => {
 			const online =
 				options.networkOnline.value && options.serverOnline.value;
@@ -181,7 +184,7 @@ export function useNetworkLifecycle(options: UseNetworkLifecycleOptions) {
 				});
 			}
 			scheduleRecheck();
-		}, recheckDelay);
+		}, pause);
 	}
 
 	function restartRecheck() {
