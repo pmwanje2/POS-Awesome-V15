@@ -10,6 +10,7 @@ import {
 	assertOfflineDataCanBeCleared,
 	db,
 	getOfflineInvoices,
+	getUndecidedOfflineInvoiceCount,
 	initPromise,
 	memory,
 	syncOfflineInvoices,
@@ -209,6 +210,46 @@ describe("the copy of a sale that is submitted online", () => {
 		const [message] = show.mock.lastCall!;
 		expect(message.title).toContain("saved on this till");
 		expect(message.detail).toContain("Do not ring it up again");
+	});
+
+	it.each([
+		["the application failed", 500],
+		["the server took too long", 408],
+		["the server got too many requests", 429],
+	])(
+		"stays when %s, because the sale may be on the server",
+		async (_, status) => {
+			await expect(sell({ [SUBMIT]: { status } })).rejects.toBeTruthy();
+
+			expect(await copies()).toEqual({ outbox: 1, journal: 1 });
+			// The cashier can send the same sale again.
+			expect(callbacks.onFinishNavigation).not.toHaveBeenCalled();
+			expect(getOfflineInvoices()).toEqual([]);
+		},
+	);
+
+	it("asks nothing any more when the same sale was sent again from the screen", async () => {
+		const invoice = { posa_client_request_id: "sale-1" };
+		await expect(
+			sell({ [SUBMIT]: { status: 500 } }, { invoice }),
+		).rejects.toBeTruthy();
+		// The cashier waits, and the server does not know the sale.
+		await db
+			.table("invoice_outbox")
+			.toCollection()
+			.modify({ updated_at: "2026-09-04T09:15:00.000Z" });
+		await syncOfflineInvoices({ automatic: true });
+		expect(getUndecidedOfflineInvoiceCount()).toBe(1);
+
+		await sell(
+			{ [SUBMIT]: { message: { name: "INV-1", docstatus: 1 } } },
+			{ invoice },
+		);
+
+		await untilNoCopies();
+		await vi.waitFor(() => expect(getOfflineInvoices()).toEqual([]), {
+			timeout: 10_000,
+		});
 	});
 
 	it("takes the goods of a waiting sale off the stock of this till", async () => {
