@@ -3,7 +3,7 @@ import {
 	ensureOfflineInvoiceRequest,
 	ensurePaymentClientRequestId,
 } from "./idempotency";
-import { getServerReason, isDeliveryProblem } from "./serverErrors";
+import { getServerReason, isDeliveryProblem, pauseAfter } from "./serverErrors";
 
 type AnyRecord = Record<string, any>;
 
@@ -130,11 +130,13 @@ function isStaleSyncLease(entry: OfflineQueueEntry) {
 	return Date.now() - lastAttempt >= SYNCING_LEASE_MS;
 }
 
-function wasRefusedRecently(entry: OfflineQueueEntry) {
-	return (
+function mustWait(entry: OfflineQueueEntry) {
+	const refusedRecently =
 		entry.status === "failed" &&
 		Date.now() - Date.parse(entry.last_attempt_at || "") <
-			AUTOMATIC_RETRY_INTERVAL_MS
+			AUTOMATIC_RETRY_INTERVAL_MS;
+	return (
+		refusedRecently || Date.now() < Date.parse(entry.next_attempt_at || "")
 	);
 }
 
@@ -478,8 +480,9 @@ export async function clearWriteQueueEntries(
 }
 
 /**
- * `automatic`: nobody asked for this attempt. Entries the server refused a short
- * time ago are then left alone, so that they do not use up their attempts.
+ * `automatic`: nobody asked for this attempt. Entries that failed a short time ago
+ * are then left alone, so that they neither use up their attempts nor add to the
+ * trouble of the server.
  */
 export async function claimRetryableQueueEntries(
 	entityType: OfflineEntityType,
@@ -506,7 +509,7 @@ export async function claimRetryableQueueEntries(
 				continue;
 			}
 
-			if (automatic && wasRefusedRecently(entry)) {
+			if (automatic && mustWait(entry)) {
 				continue;
 			}
 
@@ -648,7 +651,11 @@ export async function markWriteQueueEntryFailed(
 				last_error: getServerReason(error) || toErrorMessage(error),
 			};
 			if (isDeliveryProblem(error)) {
-				return { ...attempted, status: "pending" };
+				return {
+					...attempted,
+					status: "pending",
+					next_attempt_at: pauseAfter(error),
+				};
 			}
 
 			const nextRetryCount = Number(current.retry_count || 0) + 1;

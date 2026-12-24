@@ -6,7 +6,7 @@ import {
 	safeBulkPut,
 	startupInitPromise,
 } from "./db";
-import { isDeliveryProblem } from "./serverErrors";
+import { isDeliveryProblem, pauseAfter } from "./serverErrors";
 import { markWriteQueueEntrySyncedByIdempotencyKey } from "./writeQueue";
 
 type AnyRecord = Record<string, any>;
@@ -258,10 +258,13 @@ function markOutboxFailed(
 	error: unknown,
 ): InvoiceOutboxEntry {
 	if (isDeliveryProblem(error)) {
+		const pausedUntil = pauseAfter(error);
 		return {
 			...row,
 			status: "pending",
 			updated_at: nowIso(),
+			next_retry_at: pausedUntil,
+			nextAttemptAt: pausedUntil,
 			last_error: toErrorMessage(error),
 		};
 	}
