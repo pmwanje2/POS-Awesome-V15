@@ -774,16 +774,22 @@ export async function migrateLegacyOfflineQueues() {
 	}
 }
 
-/** The previous version kept the failed request as text. */
-function readRefusal(lastError: string | null): string {
+/**
+ * The previous version kept the failed request as text, or only its message. Null when
+ * the server did not judge the sale. An unknown text counts as a refusal.
+ */
+function readRefusal(lastError: string | null): string | null {
+	let error: AnyRecord = { message: lastError };
 	try {
-		const error = JSON.parse(lastError || "");
-		return Number.isFinite(error?.status) && !isDeliveryProblem(error)
-			? getServerReason(error) || `HTTP ${error.status}`
-			: "";
+		const request = JSON.parse(lastError || "");
+		if (request && typeof request === "object") error = request;
 	} catch {
-		return "";
+		// It is only the message.
 	}
+	if (isDeliveryProblem(error)) return null;
+	return (
+		getServerReason(error) || (error.status ? `HTTP ${error.status}` : "")
+	);
 }
 
 /**
@@ -811,7 +817,7 @@ async function reviewSalesOfThePreviousVersion() {
 			}
 			const refusal = readRefusal(sale.last_error);
 			const changes: Partial<OfflineQueueEntry> =
-				sale.status === "dead_letter" || refusal
+				sale.status === "dead_letter" || refusal !== null
 					? { status: "dead_letter", needs_decision: true }
 					: { status: "pending" };
 			// A sale that is being sent stays with the tab that sends it.
