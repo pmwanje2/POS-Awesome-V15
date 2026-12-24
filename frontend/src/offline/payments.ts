@@ -1,5 +1,6 @@
 import { isOffline } from "./db";
 import { syncOfflineCustomers } from "./customers";
+import { isTerminalLocked } from "./serverErrors";
 import {
 	claimRetryableQueueEntries,
 	clearWriteQueueEntries,
@@ -9,7 +10,9 @@ import {
 	getQueuedPayloadSnapshots,
 	markWriteQueueEntryFailed,
 	markWriteQueueEntrySynced,
+	stopsTheSync,
 	type OfflineEntityType,
+	type QueueSyncResult,
 } from "./writeQueue";
 
 type AnyRecord = Record<string, any>;
@@ -64,8 +67,15 @@ export function getPendingOfflinePaymentCount() {
 	return getQueuedPayloadCount(PAYMENT_ENTITY);
 }
 
-export async function syncOfflinePayments() {
-	await syncOfflineCustomers();
+export async function syncOfflinePayments(): Promise<QueueSyncResult> {
+	const customers = await syncOfflineCustomers();
+	if (customers.locked) {
+		return {
+			pending: getPendingOfflinePaymentCount(),
+			synced: 0,
+			locked: true,
+		};
+	}
 
 	const payments = getOfflinePayments();
 	if (!payments.length) {
@@ -81,8 +91,9 @@ export async function syncOfflinePayments() {
 	}
 
 	let synced = 0;
+	let locked: true | undefined;
 
-	for (const entry of claimedEntries) {
+	for (const [index, entry] of claimedEntries.entries()) {
 		try {
 			await frappe.call({
 				method: "posawesome.posawesome.api.payment_entry.process_pos_payment",
@@ -102,8 +113,13 @@ export async function syncOfflinePayments() {
 				error,
 				entry.last_attempt_at,
 			);
+			const unsent = claimedEntries.slice(index + 1);
+			if (await stopsTheSync(PAYMENT_ENTITY, error, unsent)) {
+				locked = isTerminalLocked(error) || undefined;
+				break;
+			}
 		}
 	}
 
-	return { pending: getPendingOfflinePaymentCount(), synced };
+	return { pending: getPendingOfflinePaymentCount(), synced, locked };
 }

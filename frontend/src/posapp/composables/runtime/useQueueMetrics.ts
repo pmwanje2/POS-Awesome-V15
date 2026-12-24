@@ -139,9 +139,11 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 			automatic: !requested,
 		});
 		// Every try of a refused cash movement counts, so not every minute.
-		const cashMovementResult = quiet
-			? null
-			: await options.syncOfflineCashMovements?.();
+		const cashMovementResult =
+			quiet || result?.locked
+				? null
+				: await options.syncOfflineCashMovements?.();
+		const locked = result?.locked || cashMovementResult?.locked;
 		if (result?.synced) {
 			options.toastStore?.show?.({
 				title: `${result.synced} offline invoice${result.synced > 1 ? "s" : ""} synced`,
@@ -149,17 +151,12 @@ export function useQueueMetrics(options: UseQueueMetricsOptions) {
 			});
 		}
 		showRefusedSales(options.toastStore, result?.refused);
-		if (result?.locked) {
+		if (locked) {
 			options.lockTerminal?.();
 			showSyncSkipped();
 		}
 		const waiting = countWaitingSales();
-		if (
-			requested &&
-			waiting > 0 &&
-			!result?.locked &&
-			!result?.refused?.length
-		) {
+		if (requested && waiting > 0 && !locked && !result?.refused?.length) {
 			options.toastStore?.show?.({
 				title: `${waiting} sale${waiting > 1 ? "s are" : " is"} still waiting`,
 				detail: "The server has not taken them yet. The till tries again by itself about every minute. Do not ring them up again.",

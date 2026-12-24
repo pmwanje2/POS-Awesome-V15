@@ -1019,6 +1019,8 @@ export default {
 			}
 			if (!isOffline()) {
 				const result = await syncOfflinePayments();
+				// The PIN starts this again.
+				if (result?.locked) employeeStore.lockTerminal();
 				if (result?.synced) {
 					proxy?.eventBus?.emit("show_message", {
 						title: `${result.synced} offline payment(s) synced`,

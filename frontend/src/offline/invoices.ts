@@ -26,6 +26,7 @@ import {
 	markWriteQueueEntryFailed,
 	markWriteQueueEntrySynced,
 	retryWriteQueueEntry,
+	stopsTheSync,
 	type OfflineEntityType,
 } from "./writeQueue";
 
@@ -379,6 +380,7 @@ function describeCancelledSale(
  */
 async function reviewLeftoverSales() {
 	const cancelled: RefusedSale[] = [];
+	let locked = false;
 	for (const copy of await getLeftoverInvoiceCopies()) {
 		let onServer: AnyRecord | null = null;
 		try {
@@ -392,7 +394,10 @@ async function reviewLeftoverSales() {
 			onServer = response?.message?.invoice || null;
 		} catch (error) {
 			// The next sync asks again.
-			if (isDeliveryProblem(error)) break;
+			if (isDeliveryProblem(error)) {
+				locked = isTerminalLocked(error);
+				break;
+			}
 			console.error("Failed to look up a sale on the server", error);
 		}
 		const cancelledSale = describeCancelledSale(copy.invoice, onServer);
@@ -409,7 +414,7 @@ async function reviewLeftoverSales() {
 		}
 		await removeInvoiceOutboxEntry(copy.client_request_id);
 	}
-	return cancelled;
+	return { cancelled, locked };
 }
 
 export type InvoiceSyncResult = {
@@ -453,10 +458,22 @@ export async function syncOfflineInvoices({
 
 	invoiceSyncInProgress = true;
 	try {
-		await syncOfflineCustomers({ automatic });
+		const customers = await syncOfflineCustomers({ automatic });
 		const refused: RefusedSale[] = [];
-		if (!shouldWriteInvoiceOutbox() && !isOffline()) {
-			refused.push(...(await reviewLeftoverSales()));
+		let locked = Boolean(customers.locked);
+		if (!locked && !shouldWriteInvoiceOutbox() && !isOffline()) {
+			const review = await reviewLeftoverSales();
+			refused.push(...review.cancelled);
+			locked = review.locked;
+		}
+		if (locked) {
+			return {
+				pending: getPendingOfflineInvoiceCount(),
+				synced: 0,
+				drafted: 0,
+				refused,
+				locked,
+			};
 		}
 
 		const invoices = getOfflineInvoices();
@@ -487,9 +504,8 @@ export async function syncOfflineInvoices({
 
 		let synced = 0;
 		let drafted = 0;
-		let locked = false;
 
-		for (const entry of claimedEntries) {
+		for (const [index, entry] of claimedEntries.entries()) {
 			const queuedInvoice: AnyRecord = {
 				...entry.payload,
 				invoice: {
@@ -519,21 +535,6 @@ export async function syncOfflineInvoices({
 				);
 			} catch (error) {
 				console.error("Failed to submit invoice", error);
-				if (isTerminalLocked(error)) {
-					locked = true;
-					const unsent = claimedEntries.slice(
-						claimedEntries.indexOf(entry),
-					);
-					for (const waiting of unsent) {
-						await markWriteQueueEntryFailed(
-							INVOICE_ENTITY,
-							Number(waiting.queue_id),
-							error,
-							waiting.last_attempt_at,
-						);
-					}
-					break;
-				}
 				const isRefused = !isDeliveryProblem(error);
 				// Only a submitted sale is done. The draft is a safe copy on the
 				// server, and the next attempt submits that same document.
@@ -552,6 +553,11 @@ export async function syncOfflineInvoices({
 				if (isRefused) {
 					if (draft) drafted += 1;
 					refused.push(describeRefusedSale(entry, error, draft));
+				}
+				const unsent = claimedEntries.slice(index + 1);
+				if (await stopsTheSync(INVOICE_ENTITY, error, unsent)) {
+					locked = isTerminalLocked(error);
+					break;
 				}
 			}
 		}

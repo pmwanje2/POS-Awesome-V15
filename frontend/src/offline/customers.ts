@@ -1,4 +1,5 @@
 import { checkDbHealth, db, isOffline, memory, persist } from "./db";
+import { isTerminalLocked } from "./serverErrors";
 import {
 	buildCustomerMobileSearchKeys,
 	buildCustomerSearchText,
@@ -12,9 +13,11 @@ import {
 	getQueuedPayloadSnapshots,
 	markWriteQueueEntryFailed,
 	markWriteQueueEntrySynced,
+	stopsTheSync,
 	refreshQueueMemory,
 	updateQueuedPayloads,
 	type OfflineEntityType,
+	type QueueSyncResult,
 } from "./writeQueue";
 
 type AnyRecord = Record<string, any>;
@@ -72,7 +75,9 @@ export function getPendingOfflineCustomerCount() {
 	return getQueuedPayloadCount(CUSTOMER_ENTITY);
 }
 
-export async function syncOfflineCustomers({ automatic = false } = {}) {
+export async function syncOfflineCustomers({
+	automatic = false,
+} = {}): Promise<QueueSyncResult> {
 	const customers = getOfflineCustomers();
 	if (!customers.length) {
 		return { pending: 0, synced: 0 };
@@ -89,8 +94,9 @@ export async function syncOfflineCustomers({ automatic = false } = {}) {
 	}
 
 	let synced = 0;
+	let locked: true | undefined;
 
-	for (const entry of claimedEntries) {
+	for (const [index, entry] of claimedEntries.entries()) {
 		const queuedCustomer = entry.payload;
 		try {
 			const result = await frappe.call({
@@ -123,10 +129,15 @@ export async function syncOfflineCustomers({ automatic = false } = {}) {
 				error,
 				entry.last_attempt_at,
 			);
+			const unsent = claimedEntries.slice(index + 1);
+			if (await stopsTheSync(CUSTOMER_ENTITY, error, unsent)) {
+				locked = isTerminalLocked(error) || undefined;
+				break;
+			}
 		}
 	}
 
-	return { pending: getPendingOfflineCustomerCount(), synced };
+	return { pending: getPendingOfflineCustomerCount(), synced, locked };
 }
 
 // Historical helper names mention "storage", but the durable customer read model

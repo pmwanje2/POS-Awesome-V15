@@ -42,6 +42,17 @@ export interface OfflineQueueEntry {
 	server_draft?: string;
 }
 
+export type QueueSyncResult = {
+	pending: number;
+	synced: number;
+	/** The server wants a cashier PIN before it takes anything. */
+	locked?: true;
+};
+
+type ClaimedQueueEntry = OfflineQueueEntry & {
+	beforeClaim: OfflineQueueEntry;
+};
+
 const WRITE_QUEUE_TABLE = "write_queue";
 const MAX_RETRY_COUNT = 5;
 const SYNCING_LEASE_MS = 5 * 60 * 1000;
@@ -132,6 +143,10 @@ function isStaleSyncLease(entry: OfflineQueueEntry) {
 	}
 
 	return Date.now() - lastAttempt >= SYNCING_LEASE_MS;
+}
+
+function lastAttemptTime(entry: OfflineQueueEntry) {
+	return Date.parse(entry.last_attempt_at || "") || 0;
 }
 
 function mustWait(entry: OfflineQueueEntry) {
@@ -535,7 +550,7 @@ export async function claimRetryableQueueEntries(
 	await ensureOfflineQueueReady();
 
 	const table = db.table(WRITE_QUEUE_TABLE);
-	const claimed: OfflineQueueEntry[] = [];
+	const claimed: ClaimedQueueEntry[] = [];
 	const claimTimestamp = nowIso();
 
 	await db.transaction("rw", table, async () => {
@@ -543,6 +558,8 @@ export async function claimRetryableQueueEntries(
 			.where("entity_type")
 			.equals(entityType)
 			.sortBy("created_at")) as OfflineQueueEntry[];
+		// An entry that breaks the server every time must not hold up the others.
+		entries.sort((a, b) => lastAttemptTime(a) - lastAttemptTime(b));
 
 		for (const entry of entries) {
 			if (!isRetryableStatus(entry.status)) {
@@ -575,12 +592,40 @@ export async function claimRetryableQueueEntries(
 			};
 
 			await table.put(nextEntry);
-			claimed.push(nextEntry);
+			claimed.push({ ...nextEntry, beforeClaim: entry });
 		}
 	});
 
 	await refreshQueueMemory(entityType);
 	return claimed;
+}
+
+/**
+ * Decides after a failed attempt whether the sync goes on. When the server did not judge
+ * the entry itself, the `unsent` ones have no better chance. They are then as they were
+ * before this sync.
+ */
+export async function stopsTheSync(
+	entityType: OfflineEntityType,
+	error: unknown,
+	unsent: ClaimedQueueEntry[],
+) {
+	if (!isDeliveryProblem(error)) return false;
+	for (const { queue_id, last_attempt_at, beforeClaim } of unsent) {
+		await updateClaimedQueueEntry(
+			entityType,
+			Number(queue_id),
+			last_attempt_at,
+			(current) => ({
+				...current,
+				status: beforeClaim.status,
+				last_attempt_at: beforeClaim.last_attempt_at,
+				next_attempt_at: beforeClaim.next_attempt_at,
+				last_error: beforeClaim.last_error,
+			}),
+		);
+	}
+	return true;
 }
 
 async function updateClaimedQueueEntry(
