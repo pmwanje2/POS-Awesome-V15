@@ -12,6 +12,7 @@ type SeedEntry = {
 	status: "pending" | "syncing" | "failed" | "dead_letter" | "synced";
 	idempotency_key: string;
 	last_error: string | null;
+	refused?: boolean;
 };
 
 function clone<T>(value: T): T {
@@ -191,6 +192,7 @@ describe("write queue transaction safety", () => {
 					status: "syncing",
 					idempotency_key: "invoice:2",
 					last_error: null,
+					refused: true,
 				},
 				{
 					queue_id: 3,
@@ -202,6 +204,7 @@ describe("write queue transaction safety", () => {
 					status: "syncing",
 					idempotency_key: "invoice:3",
 					last_error: "Still syncing",
+					refused: true,
 				},
 				{
 					queue_id: 4,
@@ -213,6 +216,7 @@ describe("write queue transaction safety", () => {
 					status: "failed",
 					idempotency_key: "invoice:4",
 					last_error: "Retry me",
+					refused: true,
 				},
 				{
 					queue_id: 5,
@@ -224,6 +228,7 @@ describe("write queue transaction safety", () => {
 					status: "dead_letter",
 					idempotency_key: "invoice:5",
 					last_error: "Exhausted",
+					refused: true,
 				},
 			]);
 

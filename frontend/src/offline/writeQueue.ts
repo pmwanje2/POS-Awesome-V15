@@ -32,6 +32,8 @@ export interface OfflineQueueEntry {
 	status: OfflineQueueStatus;
 	idempotency_key: string;
 	last_error: string | null;
+	/** The server refused this entry. Older versions did not set it. */
+	refused?: boolean;
 	/** Name of the unsubmitted document the server keeps for a refused sale. */
 	server_draft?: string;
 }
@@ -656,6 +658,7 @@ export async function markWriteQueueEntryFailed(
 				...attempted,
 				status: exhausted ? "dead_letter" : "failed",
 				retry_count: nextRetryCount,
+				refused: true,
 				...(serverDraft ? { server_draft: serverDraft } : {}),
 			};
 		},
@@ -715,10 +718,38 @@ export async function migrateLegacyOfflineQueues() {
 	}
 }
 
+/**
+ * The previous version also counted a locked till or a missing answer as a failed
+ * try. Its sales start again from zero, once: this version marks what was refused.
+ */
+async function forgetTriesOfThePreviousVersion() {
+	const table = db.table(WRITE_QUEUE_TABLE);
+	await db.transaction("rw", table, async () => {
+		const sales = (await table
+			.where("entity_type")
+			.equals("invoice")
+			.sortBy("created_at")) as OfflineQueueEntry[];
+
+		for (const sale of sales) {
+			if (sale.refused || !sale.retry_count || sale.status === "synced") {
+				continue;
+			}
+			await table.put({
+				...sale,
+				// A sale that is being sent stays with the tab that sends it.
+				status: sale.status === "syncing" ? "syncing" : "pending",
+				retry_count: 0,
+				last_error: null,
+			});
+		}
+	});
+}
+
 export async function ensureOfflineQueueReady() {
 	if (!queueReadyPromise) {
 		queueReadyPromise = (async () => {
 			await ensureQueueDbReady();
+			await forgetTriesOfThePreviousVersion();
 			await migrateLegacyOfflineQueues();
 			await refreshAllQueueMemory();
 		})().catch((error) => {
