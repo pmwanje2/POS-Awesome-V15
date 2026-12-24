@@ -311,6 +311,21 @@ describe("a waiting sale the server does not accept", () => {
 		});
 	});
 
+	it("is shown and stops after five times when the server calls the request itself bad", async () => {
+		await makeSale();
+		server.failure = failedCall(400, REASON);
+		server.draftFailure = failedCall(400, REASON);
+
+		const result = await syncOfflineInvoices();
+		expect(result.refused).toEqual([
+			expect.objectContaining({ requestId: "sale-1", reason: REASON }),
+		]);
+
+		await syncTimes(6);
+		expect(server.calls(SUBMIT)).toBe(5);
+		expect(getStuckOfflineInvoiceCount()).toBe(1);
+	});
+
 	it.each(["syncing", "synced"])(
 		"is not sent again while its status is %s",
 		async (status) => {
