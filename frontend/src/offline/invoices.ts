@@ -223,6 +223,12 @@ function prepareOfflineInvoiceEntry(entry: AnyRecord) {
 	return cleanEntry;
 }
 
+function takeOffLocalStock(invoice: AnyRecord) {
+	if (invoice?.items && shouldValidateOfflineInvoiceStock(invoice)) {
+		updateLocalStock(invoice.items);
+	}
+}
+
 export async function saveOfflineInvoice(entry: AnyRecord) {
 	const cleanEntry = prepareOfflineInvoiceEntry(entry);
 	if (shouldWriteInvoiceOutbox()) {
@@ -233,12 +239,7 @@ export async function saveOfflineInvoice(entry: AnyRecord) {
 		cleanEntry,
 	);
 
-	if (
-		entry.invoice?.items &&
-		shouldValidateOfflineInvoiceStock(entry.invoice)
-	) {
-		updateLocalStock(entry.invoice.items);
-	}
+	takeOffLocalStock(entry.invoice);
 
 	return createdEntry;
 }
@@ -252,6 +253,7 @@ export async function keepUnansweredInvoice(entry: AnyRecord) {
 	if (!shouldWriteInvoiceOutbox()) {
 		await removeInvoiceOutboxEntry(entry.invoice.posa_client_request_id);
 	}
+	takeOffLocalStock(entry.invoice);
 	return waiting;
 }
 

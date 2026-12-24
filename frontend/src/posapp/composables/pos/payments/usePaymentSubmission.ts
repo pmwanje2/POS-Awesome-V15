@@ -1596,22 +1596,27 @@ export function usePaymentSubmission(options: PaymentSubmissionOptions) {
 				}
 			}
 
-			if (errorCode === "RETURN_PAYMENT_AMOUNT_SIGN") {
+			const canCorrectReturn =
+				doc.is_return &&
+				doc.payments?.some(
+					(payment: any) =>
+						payment.amount > 0 || payment.base_amount > 0,
+				);
+			if (
+				errorCode === "RETURN_PAYMENT_AMOUNT_SIGN" &&
+				canCorrectReturn
+			) {
 				stores?.toastStore?.show({
 					title: __("Fixing payment amounts for return invoice..."),
 					color: "warning",
 				});
 
-				if (doc.payments) {
-					doc.payments.forEach((payment: any) => {
-						if (payment.amount > 0)
-							payment.amount = -Math.abs(payment.amount);
-						if (payment.base_amount > 0)
-							payment.base_amount = -Math.abs(
-								payment.base_amount,
-							);
-					});
-				}
+				doc.payments.forEach((payment: any) => {
+					if (payment.amount > 0)
+						payment.amount = -Math.abs(payment.amount);
+					if (payment.base_amount > 0)
+						payment.base_amount = -Math.abs(payment.base_amount);
+				});
 				// Retry
 				console.log("Retrying submission with fixed payment amounts");
 				return new Promise((resolve) =>
