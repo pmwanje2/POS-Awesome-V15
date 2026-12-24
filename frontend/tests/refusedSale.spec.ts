@@ -34,7 +34,11 @@ const LOCKED = "This POS terminal is locked. Verify a cashier PIN to continue.";
 const REASON = "Batch B-1 of Item 1 has expired.";
 
 /** What a failed frappe.call rejects with. */
-function failedCall(status: number, message?: string) {
+function failedCall(
+	status: number,
+	message?: string,
+	body: Record<string, unknown> = {},
+) {
 	return {
 		status,
 		responseJSON: message
@@ -42,10 +46,31 @@ function failedCall(status: number, message?: string) {
 					_server_messages: JSON.stringify([
 						JSON.stringify({ message: `<b>${message}</b>` }),
 					]),
+					...body,
 				}
 			: undefined,
 	};
 }
+
+/** Answers that say nothing about the sale itself. */
+const SERVER_TROUBLE: Array<[string, ReturnType<typeof failedCall>]> = [
+	["the application fails", failedCall(500)],
+	["the database is blocked", failedCall(508)],
+	["the server takes too long", failedCall(408)],
+	["the server gets too many requests", failedCall(429, "Too many requests")],
+];
+const SIGNED_OUT: Array<[string, ReturnType<typeof failedCall>]> = [
+	["nobody is signed in", failedCall(401)],
+	[
+		"the session has ended",
+		failedCall(403, "Sitzung abgelaufen", { session_expired: 1 }),
+	],
+	["the session has ended (text only)", failedCall(403, "Session Expired")],
+	[
+		"the page has an old security token",
+		failedCall(400, "Ungültige Anfrage", { exc_type: "CSRFTokenError" }),
+	],
+];
 
 type Document = { name: string; docstatus: number };
 
@@ -403,6 +428,9 @@ describe("a waiting sale the server does not accept", () => {
 		["the till is locked", failedCall(403, LOCKED)],
 		["the connection is lost", failedCall(0)],
 		["the web server cannot reach the application", failedCall(502)],
+		["a network sign-in page answers", { status: 200 } as any],
+		...SERVER_TROUBLE,
+		...SIGNED_OUT,
 	])("uses no attempt and saves no draft while %s", async (_, failure) => {
 		await makeSale();
 		server.failure = failure;
@@ -417,6 +445,24 @@ describe("a waiting sale the server does not accept", () => {
 		await syncOfflineInvoices();
 		expect(server.documents.get("sale-1")?.docstatus).toBe(1);
 	});
+
+	it.each(SERVER_TROUBLE)(
+		"is not sent every time while %s",
+		async (_, failure) => {
+			await makeSale();
+			server.failure = failure;
+			await syncOfflineInvoices({ automatic: true });
+
+			await syncOfflineInvoices({ automatic: true });
+			expect(server.calls(SUBMIT)).toBe(1);
+			await syncOfflineInvoices();
+			expect(server.calls(SUBMIT)).toBe(2);
+
+			vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+			await syncOfflineInvoices({ automatic: true });
+			expect(server.calls(SUBMIT)).toBe(3);
+		},
+	);
 
 	it("uses no attempt for a cash movement while the till is locked", async () => {
 		await saveOfflineCashMovement({
