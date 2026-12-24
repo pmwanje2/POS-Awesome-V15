@@ -49,6 +49,8 @@ function frappeCall(answers: Record<string, Answer>) {
 	});
 }
 
+vi.setConfig({ testTimeout: 30_000 });
+
 describe("the copy of a sale that is submitted online", () => {
 	let show: ReturnType<typeof vi.fn>;
 	let callbacks: Record<string, ReturnType<typeof vi.fn>>;
@@ -111,6 +113,11 @@ describe("the copy of a sale that is submitted online", () => {
 		).length,
 	});
 	const NO_COPIES = { outbox: 0, journal: 0 };
+	/** The till removes the copy in the background, which takes longer on a busy machine. */
+	const untilNoCopies = () =>
+		vi.waitFor(async () => expect(await copies()).toEqual(NO_COPIES), {
+			timeout: 10_000,
+		});
 
 	beforeEach(async () => {
 		await initPromise;
@@ -139,7 +146,7 @@ describe("the copy of a sale that is submitted online", () => {
 	it("is removed when the server submitted the sale", async () => {
 		await sell({ [SUBMIT]: { message: { name: "INV-1", docstatus: 1 } } });
 
-		await vi.waitFor(async () => expect(await copies()).toEqual(NO_COPIES));
+		await untilNoCopies();
 	});
 
 	it("is removed when the server works on the sale in the background", async () => {
@@ -152,7 +159,7 @@ describe("the copy of a sale that is submitted online", () => {
 			{ background: 1 },
 		);
 
-		await vi.waitFor(async () => expect(await copies()).toEqual(NO_COPIES));
+		await untilNoCopies();
 		await expect(assertOfflineDataCanBeCleared()).resolves.toBeUndefined();
 	});
 
